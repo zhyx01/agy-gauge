@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agy-gauge</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="title-group">
+        <span class="dot" id="connDot"></span>
+        <h1>agy-gauge</h1>
+        <span class="badge" id="modeBadge">连接中</span>
+      </div>
+      <div class="actions">
+        <button class="icon-btn" id="mockToggleBtn" title="切换实时/预览数据">预览</button>
+        <button class="icon-btn" id="refreshBtn" title="立即刷新">刷新</button>
+        <button class="icon-btn" id="settingsToggleBtn" title="自定义预警阈值">设置</button>
+      </div>
+    </header>
+
+    <div class="banner hidden" id="warningBanner"></div>
+
+    <!-- 1. Prompt Cache 5-Minute Countdown -->
+    <section class="card" id="cacheCard">
+      <div class="card-head">
+        <span class="card-title">Prompt Cache 倒计时</span>
+        <div class="card-meta">
+          <span class="pill" id="cacheStatusPill">冷态</span>
+          <button class="mini-btn" id="resetCacheBtn" title="手动重置 5 分钟计时">重置 5m</button>
+        </div>
+      </div>
+      <div class="cache-body">
+        <div class="countdown" id="cacheCountdown">00:00</div>
+        <div class="cache-stats">
+          <div class="stat-line">命中率：<strong id="cacheHitRate">--</strong></div>
+          <div class="stat-line">缓存读取：<strong id="cacheReadTokens">0</strong></div>
+        </div>
+      </div>
+      <div class="progress-track slim">
+        <div class="progress-fill" id="cacheBar" style="width: 0%"></div>
+      </div>
+    </section>
+
+    <!-- 2. Custom Context Watermark Alert -->
+    <section class="card" id="contextCard">
+      <div class="card-head">
+        <span class="card-title">上下文水位</span>
+        <span class="pill" id="contextAlertPill">正常</span>
+      </div>
+      <div class="context-numbers">
+        <div>
+          <span class="big-num" id="contextTokens">0</span>
+          <span class="sub-num">/ <span id="contextLimit">200K</span></span>
+        </div>
+        <div class="big-pct" id="contextPercent">0%</div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="contextBar" style="width: 0%"></div>
+        <div class="marker warn" id="warnMarker" title="预警线"></div>
+        <div class="marker danger" id="dangerMarker" title="危险线"></div>
+        <div class="marker compact" id="compactMarker" title="97% 自动压缩线"></div>
+      </div>
+      <div class="context-footer">
+        <span id="contextModel">Model: --</span>
+        <span id="contextReason">等待对话</span>
+      </div>
+    </section>
+
+    <!-- 3. 5H / 7D Real-Time Model Quotas -->
+    <section class="card" id="quotaCard">
+      <div class="card-head">
+        <span class="card-title">5H / 7D 模型额度</span>
+        <span class="sub-label" id="planLabel">--</span>
+      </div>
+      <div class="quota-list" id="quotaList">
+        <div class="empty-state">正在读取模型配额...</div>
+      </div>
+    </section>
+
+    <!-- Settings Drawer -->
+    <section class="card hidden" id="settingsPanel">
+      <div class="card-head">
+        <span class="card-title">自定义预警阈值</span>
+        <button class="mini-btn" id="closeSettingsBtn">收起</button>
+      </div>
+      <form id="settingsForm" class="settings-form">
+        <label>
+          <span>上下文预警 (Tokens)</span>
+          <input type="number" name="contextWarnTokens" min="10000" step="5000" />
+        </label>
+        <label>
+          <span>上下文危险 (Tokens)</span>
+          <input type="number" name="contextDangerTokens" min="20000" step="5000" />
+        </label>
+        <label>
+          <span>上下文预警 (%)</span>
+          <input type="number" name="contextWarnPercent" min="10" max="95" />
+        </label>
+        <label>
+          <span>上下文危险 (%)</span>
+          <input type="number" name="contextDangerPercent" min="20" max="96" />
+        </label>
+        <label>
+          <span>额度偏低预警 (%)</span>
+          <input type="number" name="quotaWarnPercent" min="5" max="80" />
+        </label>
+        <label>
+          <span>轮询间隔 (秒)</span>
+          <input type="number" name="pollIntervalSeconds" min="5" max="120" />
+        </label>
+        <button type="submit" class="primary-btn">保存配置</button>
+      </form>
+    </section>
+
+    <footer class="footer">
+      <span id="lastUpdated">未更新</span>
+      <span>Antigravity Desktop Sidecar</span>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

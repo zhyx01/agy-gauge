@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agy-gauge — 交互预览</title>
+  <style>
+    :root {
+      --foreground: #0f172a;
+      --muted-foreground: #64748b;
+      --secondary: #e2e8f0;
+      --accent: rgba(148, 163, 184, 0.16);
+      --primary: #2563eb;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      background: #ffffff;
+      font-family: "Google Sans Flex", "Google Sans", "Inter", "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+      color: #334155;
+      -webkit-font-smoothing: antialiased;
+    }
+    .sidebar {
+      width: 228px;
+      flex-shrink: 0;
+      background: #f8fafc;
+      border-right: 1px solid #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px 12px 14px;
+    }
+    .brand {
+      font-size: 13px;
+      font-weight: 700;
+      color: #0f172a;
+      padding: 4px 10px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #3b82f6;
+    }
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-item {
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      color: #475569;
+    }
+    .nav-item.active {
+      background: #e2e8f0;
+      color: #0f172a;
+      font-weight: 600;
+    }
+    .sidebar-bottom {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 10px;
+      border-top: 1px solid #e2e8f0;
+    }
+    .native-settings-btn {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      font: inherit;
+      font-size: 13px;
+      color: #334155;
+      cursor: pointer;
+      text-align: left;
+    }
+    .native-settings-btn:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+    .main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      align-items: center;
+      padding: 36px 24px 48px;
+      position: relative;
+    }
+    .hint {
+      position: absolute;
+      top: 18px;
+      font-size: 12px;
+      color: #64748b;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      padding: 6px 14px;
+      border-radius: 999px;
+    }
+    .composer {
+      width: min(860px, 96%);
+      background: linear-gradient(135deg, rgba(240, 247, 255, 0.7), #ffffff 22%, #ffffff 78%, rgba(235, 244, 255, 0.8));
+      border: 1.5px solid #cbd5e1;
+      border-top-color: #93c5fd;
+      border-radius: 22px;
+      box-shadow: 0 6px 24px rgba(15, 23, 42, 0.05);
+      padding: 16px 18px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .prompt { font-size: 15px; color: #64748b; padding-left: 2px; }
+    .toolbar { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }
+    .left, .right { display: flex; align-items: center; gap: 12px; font-size: 13px; color: #475569; }
+    .slot { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; justify-content: center; }
+    .voice-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      background: #0f172a;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+    }
+
+    /* Simulated Native Antigravity Settings Dialog */
+    .native-dialog-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      backdrop-filter: blur(3px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+    }
+    .native-dialog-backdrop.open { display: flex; }
+    .native-dialog {
+      position: relative;
+      width: min(780px, calc(100vw - 32px));
+      height: min(560px, 82vh);
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+      display: flex;
+      overflow: hidden;
+    }
+    .native-dialog-close {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: #64748b;
+      font-size: 18px;
+      cursor: pointer;
+      z-index: 2;
+    }
+    .native-dialog-close:hover { background: #f1f5f9; color: #0f172a; }
+    .native-settings-nav {
+      width: 204px;
+      flex-shrink: 0;
+      background: #f8fafc;
+      border-right: 1px solid #e2e8f0;
+      padding: 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .native-settings-nav-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #0f172a;
+      padding: 4px 10px 10px;
+    }
+    .native-nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 32px;
+      padding: 6px 10px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: #64748b;
+      font: inherit;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .native-nav-btn:hover { background: rgba(148, 163, 184, 0.14); color: #0f172a; }
+    .native-nav-btn[aria-selected="true"] {
+      background: #e2e8f0;
+      color: #0f172a;
+      font-weight: 600;
+    }
+    .native-settings-content {
+      flex: 1;
+      min-width: 0;
+      padding: 22px 26px;
+      overflow-y: auto;
+    }
+    .native-settings-content h2 {
+      font-size: 16px;
+      color: #0f172a;
+      margin-bottom: 8px;
+    }
+    .native-settings-content p {
+      font-size: 13px;
+      color: #64748b;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div>
+      <div class="brand"><span class="brand-dot"></span>Antigravity Desktop</div>
+      <div class="nav-list">
+        <div class="nav-item active">新对话</div>
+        <div class="nav-item">工作区</div>
+        <div class="nav-item">Plugins</div>
+      </div>
+    </div>
+    <div class="sidebar-bottom">
+      <button type="button" class="native-settings-btn" data-testid="settings-button" id="nativeSettingsBtn">
+        <span>⚙</span>
+        <span>Settings</span>
+      </button>
+    </div>
+  </aside>
+  <main class="main">
+    <div class="hint">本地预览：左下角保留原生「⚙ Settings」，点击后可在原生设置弹窗左侧看到「agy-gauge」项</div>
+    <div class="composer">
+      <div class="prompt">随时提问，@ 可提及，/ 可执行操作</div>
+      <div class="toolbar">
+        <div class="left">
+          <span>＋</span>
+          <span>✦ Gemini Hydrogen 低 ⌄</span>
+        </div>
+        <div class="slot" data-agy-quota-slot></div>
+        <div class="right">
+          <span>🛡️ 极速 ⌄</span>
+          <span>🎙️</span>
+          <span class="voice-btn">|||</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="native-dialog-backdrop" id="nativeSettingsBackdrop"></div>
+
+  <script>
+    (() => {
+      const backdrop = document.getElementById('nativeSettingsBackdrop');
+      const triggerBtn = document.getElementById('nativeSettingsBtn');
+      const pages = {
+        general: { title: 'General', desc: '原生常规设置示例（语言、启动行为与基础偏好）。' },
+        account: { title: 'Account', desc: '原生账号设置示例（登录状态、订阅计划与凭据）。' },
+        models: { title: 'Models', desc: '原生模型设置示例（默认模型与推理配置）。' },
+        shortcuts: { title: 'Shortcuts', desc: '原生快捷键设置示例（键盘导航与快捷命令）。' },
+      };
+      let activeKey = 'general';
+
+      function closeDialog() {
+        backdrop.classList.remove('open');
+        backdrop.innerHTML = '';
+      }
+
+      function renderDialog() {
+        backdrop.innerHTML = `
+          <div class="native-dialog" role="dialog" aria-modal="true" aria-label="Settings" data-agy-native-settings-dialog>
+            <button type="button" class="native-dialog-close" aria-label="Close" id="nativeDialogClose">×</button>
+            <nav class="native-settings-nav" data-agy-native-settings-nav>
+              <div class="native-settings-nav-title">Settings</div>
+              <button type="button" class="native-nav-btn" data-key="general" aria-selected="${activeKey === 'general'}">General</button>
+              <button type="button" class="native-nav-btn" data-key="account" aria-selected="${activeKey === 'account'}">Account</button>
+              <button type="button" class="native-nav-btn" data-key="models" aria-selected="${activeKey === 'models'}">Models</button>
+              <button type="button" class="native-nav-btn" data-key="shortcuts" aria-selected="${activeKey === 'shortcuts'}">Shortcuts</button>
+            </nav>
+            <section class="native-settings-content" data-agy-native-settings-content>
+              <h2 id="nativeContentTitle">${pages[activeKey].title}</h2>
+              <p id="nativeContentDesc">${pages[activeKey].desc}</p>
+            </section>
+          </div>
+        `;
+        backdrop.classList.add('open');
+
+        backdrop.querySelector('#nativeDialogClose').addEventListener('click', closeDialog);
+        backdrop.querySelectorAll('.native-nav-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            activeKey = btn.getAttribute('data-key') || 'general';
+            backdrop.querySelectorAll('.native-nav-btn').forEach((b) => {
+              b.setAttribute('aria-selected', String(b === btn));
+            });
+            backdrop.querySelector('#nativeContentTitle').textContent = pages[activeKey].title;
+            backdrop.querySelector('#nativeContentDesc').textContent = pages[activeKey].desc;
+          });
+        });
+      }
+
+      triggerBtn.addEventListener('click', () => {
+        if (backdrop.classList.contains('open')) closeDialog();
+        else renderDialog();
+      });
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) closeDialog();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && backdrop.classList.contains('open')) closeDialog();
+      });
+    })();
+  </script>
+  <script src="/settings-modal.js"></script>
+  <script src="/composer-overlay.js"></script>
+</body>
+</html>

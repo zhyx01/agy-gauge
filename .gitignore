@@ -1,0 +1,18 @@
+# Dependencies & caches
+node_modules/
+.npm/
+
+# Generated plugin manifest & runtime data
+sidecars/monitor/sidecar.json
+*.log
+*.tmp
+.vault.key
+accounts_vault.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+.env.*

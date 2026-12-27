@@ -5,7 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { AccountManager } from '../sidecars/monitor/lib/account-manager.mjs';
+import {
+  AccountManager,
+  isAntigravityAuthTarget,
+  parseCredentialBlobMeta,
+} from '../sidecars/monitor/lib/account-manager.mjs';
 import {
   buildBootstrapScript,
   CdpInjector,
@@ -15,27 +19,48 @@ import { parseContextAndCache, resolveActiveConversationId } from '../sidecars/m
 import {
   mergeQuotaSources,
   parseCliUsageOutput,
+  parseQuotaSummaryResponse,
   parseUserStatusQuota,
 } from '../sidecars/monitor/lib/quota-parser.mjs';
+import {
+  buildCleanLaunchEnv,
+  parseTasklistCsv,
+  runRelaunchWorker,
+} from '../sidecars/monitor/lib/relaunch-worker.mjs';
 import { LocalStore, migrateLegacyDataIfNeeded } from '../sidecars/monitor/lib/store.mjs';
+import {
+  compareSemver,
+  normalizeGithubRelease,
+  parseSemver,
+  UpdateManager,
+} from '../sidecars/monitor/lib/update-manager.mjs';
+import {
+  aggregateUsageEvents,
+  decodeGenerationMetadata,
+  detectCacheAnomalies,
+  UsageAnalytics,
+} from '../sidecars/monitor/lib/usage-analytics.mjs';
 import { createServer } from '../sidecars/monitor/server.mjs';
 
 test('LocalStore persists and clamps custom thresholds, toggles, and themeMode', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gauge-test-'));
   const store = new LocalStore(tmpDir);
   assert.equal(store.getSettings().pollIntervalSeconds, 5);
+  assert.equal(store.getSettings().autoCheckUpdates, true);
   const updated = store.updateSettings({
     contextWarnTokens: 90_000,
     contextDangerTokens: 80_000,
     showComposerPill: true,
     showQuotaSegment: false,
     autoRestartOnSwitch: false,
+    autoCheckUpdates: false,
     themeMode: 'dark',
   });
   assert.equal(updated.contextWarnTokens, 90_000);
   assert.equal(updated.contextDangerTokens, 110_000);
   assert.equal(updated.showQuotaSegment, false);
   assert.equal(updated.autoRestartOnSwitch, false);
+  assert.equal(updated.autoCheckUpdates, false);
   assert.equal(updated.themeMode, 'dark');
 
   const invalidTheme = store.updateSettings({ themeMode: 'neon' });
@@ -43,6 +68,7 @@ test('LocalStore persists and clamps custom thresholds, toggles, and themeMode',
 
   const reloaded = new LocalStore(tmpDir);
   assert.equal(reloaded.getSettings().contextWarnTokens, 90_000);
+  assert.equal(reloaded.getSettings().autoCheckUpdates, false);
   assert.equal(reloaded.getSettings().themeMode, 'dark');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -570,7 +596,7 @@ test('settings-modal.js never mounts a bottom-left floating trigger and embeds i
           this.appendChild(child);
         }
       }
-      for (const tab of ['general', 'thresholds', 'accounts']) {
+      for (const tab of ['general', 'thresholds', 'usage', 'accounts']) {
         if (this._innerHTML.includes(`data-tab="${tab}"`)) {
           const btn = new MiniElement('button');
           btn.className = 'tab-btn';
@@ -970,7 +996,7 @@ test('settings-modal.js never mounts a bottom-left floating trigger and embeds i
   void origProto;
 });
 
-test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with collision guard, and uses Scheme A fonts', () => {
+test('composer-overlay.js renders color-coded 5H/7D/context SVG rings with hover tips, centers pill with collision guard, and uses Scheme A fonts', () => {
   const overlaySrc = fs.readFileSync(
     path.resolve(process.cwd(), 'sidecars/monitor/ui/composer-overlay.js'),
     'utf8',
@@ -980,19 +1006,37 @@ test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with 
     'utf8',
   );
 
-  // Scheme A font tokens in both overlay & settings
+  // Scheme A font tokens + Google M3 Tonal Blue design tokens in both overlay & settings
   for (const src of [overlaySrc, modalSrc]) {
     assert.ok(src.includes('--font-ui: var(--font-sans, "Google Sans Flex"'));
     assert.ok(src.includes('--font-num: var(--font-mono, "Google Sans Code"'));
+    assert.ok(src.includes('#0b57d0'), 'should define M3 Classic Blue light primary');
+    assert.ok(src.includes('#c2e7ff'), 'should define M3 Tonal Blue secondary container');
+    assert.ok(src.includes('#a8c7fa'), 'should define M3 Classic Blue dark primary');
+    assert.ok(src.includes('#004a77'), 'should define M3 Dark secondary container');
     assert.ok(!src.includes('-apple-system, BlinkMacSystemFont, "Segoe UI"'));
   }
 
-  // Separate 5H and 7D dot elements & compact SVG context ring; no cache timer UI
-  assert.ok(overlaySrc.includes('id="q5hDot"'));
-  assert.ok(overlaySrc.includes('id="q7dDot"'));
-  assert.ok(overlaySrc.includes('id="cRingArc"'));
+  // Isolated lowercase 5h/7d/ctx pods with true conic-gradient feathered rings + rich hover tooltip + update reminder controls; no cache timer UI
+  assert.ok(overlaySrc.includes('id="q5hRing"'));
+  assert.ok(overlaySrc.includes('id="q7dRing"'));
+  assert.ok(overlaySrc.includes('id="cRing"'));
+  assert.ok(overlaySrc.includes('conic-gradient(from 0deg'));
+  assert.ok(overlaySrc.includes('<span class="u-lbl">5h</span>'));
+  assert.ok(overlaySrc.includes('<span class="u-lbl">7d</span>'));
+  assert.ok(overlaySrc.includes('<span class="u-lbl">ctx</span>'));
+  assert.ok(overlaySrc.includes('id="q5hRingNum"'));
+  assert.ok(overlaySrc.includes('id="q7dRingNum"'));
+  assert.ok(overlaySrc.includes('id="cRingNum"'));
+  assert.ok(overlaySrc.includes('id="hoverTip"'));
+  assert.ok(overlaySrc.includes('id="pillUpdateDot"'));
+  assert.ok(overlaySrc.includes('id="popUpdateBanner"'));
+  assert.ok(modalSrc.includes('id="sAutoCheckUpdates"'));
+  assert.ok(modalSrc.includes('id="mCheckUpdateBtn"'));
+  assert.ok(modalSrc.includes('id="mInstallUpdateBtn"'));
+  assert.ok(!overlaySrc.includes('id="q5hVal"'));
+  assert.ok(!overlaySrc.includes('id="q7dVal"'));
   assert.ok(!overlaySrc.includes('id="cDot"'));
-  assert.ok(!overlaySrc.includes('cRingArc.className ='));
   assert.ok(!overlaySrc.includes('id="popCacheTimer"'));
   assert.ok(!overlaySrc.includes('id="popResetBtn"'));
   assert.ok(!modalSrc.includes('id="sCacheTtl"'));
@@ -1189,6 +1233,7 @@ test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with 
     fetch: async () => ({ ok: false, status: 503 }),
   };
 
+  const capturedIntervals = [];
   vm.runInNewContext(overlaySrc, {
     window: win,
     document: doc,
@@ -1199,7 +1244,10 @@ test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with 
     fetch: win.fetch,
     setTimeout: () => 1,
     clearTimeout: () => {},
-    setInterval: () => 1,
+    setInterval: (fn, ms) => {
+      capturedIntervals.push({ fn, ms });
+      return capturedIntervals.length;
+    },
     clearInterval: () => {},
   });
 
@@ -1243,62 +1291,112 @@ test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with 
   assert.equal(pillHost.parentElement, toolbar);
   assert.equal(belowBar.style.display, 'none');
 
-  // 5. Independent 5H/7D dots, SVG circular context ring, and cache hit dot
+  // 5. Isolated 5h/7d/ctx pods with true conic-gradient feathered rings, independent alert tinting, and active model pool selection
   win.__AGY_GAUGE_OVERLAY__.renderAll({
     mode: 'live',
     settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
     quota: {
-      buckets: [{ group: 'Gemini Models', fiveHourPercent: 95, weeklyPercent: 10 }],
+      buckets: [
+        {
+          group: 'Gemini Models',
+          fiveHourPercent: 95,
+          fiveHourSecondsUntilReset: 7200,
+          weeklyPercent: 10,
+          weeklySecondsUntilReset: 86400,
+        },
+        {
+          group: 'Claude and GPT models',
+          fiveHourPercent: 100,
+          weeklyPercent: 24,
+        },
+      ],
     },
-    context: { currentTokens: 42_000, contextLimit: 200_000, latestCacheHitRate: 92 },
+    context: { model: 'gemini-4-neon', currentTokens: 42_000, contextLimit: 200_000, latestCacheHitRate: 92 },
     accounts: { accounts: [], currentSession: null },
   });
-  const q5hDot = pillHost.shadowRoot.getElementById('q5hDot');
-  const q7dDot = pillHost.shadowRoot.getElementById('q7dDot');
+  const q5hSeg = pillHost.shadowRoot.getElementById('q5hSeg');
+  const q7dSeg = pillHost.shadowRoot.getElementById('q7dSeg');
+  const q5hRing = pillHost.shadowRoot.getElementById('q5hRing');
+  const q7dRing = pillHost.shadowRoot.getElementById('q7dRing');
+  const q5hRingNum = pillHost.shadowRoot.getElementById('q5hRingNum');
+  const q7dRingNum = pillHost.shadowRoot.getElementById('q7dRingNum');
+  const q7dUnit = pillHost.shadowRoot.getElementById('q7dUnit');
   const cSeg = pillHost.shadowRoot.getElementById('cSeg');
-  const cRingArc = pillHost.shadowRoot.getElementById('cRingArc');
+  const cRing = pillHost.shadowRoot.getElementById('cRing');
+  const cRingNum = pillHost.shadowRoot.getElementById('cRingNum');
   const tDot = pillHost.shadowRoot.getElementById('tDot');
   const tHitVal = pillHost.shadowRoot.getElementById('tHitVal');
-  assert.equal(pillHost.shadowRoot.getElementById('q5hVal').textContent, '95%');
-  assert.equal(pillHost.shadowRoot.getElementById('q7dVal').textContent, '10%');
-  assert.equal(q5hDot.className, 'dot'); // healthy green
-  assert.equal(q7dDot.className, 'dot danger'); // critical red independently!
-  assert.equal(cRingArc.getAttribute('class'), 'ctx-ring-arc');
-  assert.ok(Number(cRingArc.getAttribute('stroke-dashoffset')) < 34 && Number(cRingArc.getAttribute('stroke-dashoffset')) > 30);
+
+  // 5h stays calm while ONLY 7d turns danger!
+  assert.equal(q5hSeg.className, 'u-pod');
+  assert.equal(q5hRing.getAttribute('data-tone'), 'ok');
+  assert.ok(String(q5hRing.style.background).includes('conic-gradient(from 0deg'));
+  assert.equal(q5hRingNum.textContent, '95');
+  assert.equal(q7dSeg.className, 'u-pod danger');
+  assert.equal(q7dRing.getAttribute('data-tone'), 'danger');
+  assert.equal(q7dRingNum.textContent, '10');
+  assert.ok(q5hSeg.getAttribute('title').includes('5h 剩余 95%'));
+  assert.ok(q7dSeg.getAttribute('title').includes('7d 剩余 10%'));
+  assert.equal(cSeg.className, 'u-pod');
+  assert.equal(cRing.getAttribute('data-tone'), 'blue');
+  assert.ok(String(cRing.style.background).includes('conic-gradient(from 0deg'));
+  assert.equal(cRingNum.textContent, '21');
   assert.ok(cSeg.getAttribute('title').includes('42K / 200K (21%)'));
   assert.equal(tHitVal.textContent, '92%');
-  assert.equal(tDot.className, 'dot'); // >= 50% healthy green
+  assert.equal(tDot.className, 'dot');
 
+  // Switching conversation to Claude automatically selects Claude & GPT quota pool!
   win.__AGY_GAUGE_OVERLAY__.renderAll({
     mode: 'live',
     settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
     quota: {
-      buckets: [{ group: 'Gemini Models', fiveHourPercent: 25, weeklyPercent: null }],
+      buckets: [
+        { group: 'Gemini Models', fiveHourPercent: 95, weeklyPercent: 82 },
+        { group: 'Claude and GPT models', fiveHourPercent: 100, weeklyPercent: 25 },
+      ],
     },
-    context: { currentTokens: 90_000, contextLimit: 200_000, latestCacheHitRate: 35 },
+    context: { model: 'claude-opus-5-5', currentTokens: 90_000, contextLimit: 200_000, latestCacheHitRate: 35 },
     accounts: { accounts: [], currentSession: null },
   });
-  assert.equal(pillHost.shadowRoot.getElementById('q5hVal').textContent, '25%');
-  assert.equal(pillHost.shadowRoot.getElementById('q7dVal').textContent, '--');
-  assert.equal(q5hDot.className, 'dot warn');
-  assert.equal(q7dDot.className, 'dot cold');
-  assert.equal(cRingArc.getAttribute('class'), 'ctx-ring-arc warn');
+  assert.equal(q5hSeg.className, 'u-pod'); // 100% stays calm
+  assert.equal(q5hRingNum.textContent, '100');
+  assert.equal(q5hRing.style.background, 'rgba(var(--rgb-ok), 0.9)'); // seamless full ring
+  assert.ok(q5hSeg.getAttribute('title').includes('Claude and GPT models'));
+  assert.equal(q7dSeg.className, 'u-pod warn'); // ONLY 7d turns amber warn
+  assert.equal(q7dRing.getAttribute('data-tone'), 'warn');
+  assert.equal(q7dRingNum.textContent, '25');
+  assert.equal(cSeg.className, 'u-pod warn');
+  assert.equal(cRing.getAttribute('data-tone'), 'warn');
+  assert.equal(cRingNum.textContent, '45');
   assert.equal(tHitVal.textContent, '35%');
-  assert.equal(tDot.className, 'dot warn'); // 1..49% warn yellow
+  assert.equal(tDot.className, 'dot warn');
 
+  // 0% depleted 5h + missing 7d + danger ctx
   win.__AGY_GAUGE_OVERLAY__.renderAll({
     mode: 'live',
     settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
     quota: {
-      buckets: [{ group: 'Gemini Models', fiveHourPercent: 25, weeklyPercent: null }],
+      buckets: [{ group: 'Gemini Models', fiveHourPercent: 0, weeklyPercent: null }],
     },
     context: { currentTokens: 140_000, contextLimit: 200_000, latestCacheHitRate: null },
     accounts: { accounts: [], currentSession: null },
   });
-  assert.equal(cRingArc.getAttribute('class'), 'ctx-ring-arc danger');
+  assert.equal(q5hSeg.className, 'u-pod danger');
+  assert.equal(q5hRing.getAttribute('data-tone'), 'danger');
+  assert.equal(q5hRing.style.background, 'rgba(var(--rgb-danger), var(--ring-depleted-a))');
+  assert.equal(q5hRingNum.textContent, '0');
+  assert.ok(q5hSeg.getAttribute('title').includes('5h 剩余 0%'));
+  assert.equal(q7dSeg.className, 'u-pod');
+  assert.equal(q7dRing.getAttribute('data-tone'), 'cold');
+  assert.equal(q7dRingNum.textContent, '--');
+  assert.equal(q7dUnit.classList.contains('hidden'), true);
+  assert.equal(cSeg.className, 'u-pod danger');
+  assert.equal(cRing.getAttribute('data-tone'), 'danger');
+  assert.equal(cRingNum.textContent, '70');
   assert.equal(tHitVal.textContent, '--');
-  assert.equal(tDot.className, 'dot cold'); // missing -> cold gray
+  assert.equal(tDot.className, 'dot cold');
 
+  // Empty buckets & 0 context
   win.__AGY_GAUGE_OVERLAY__.renderAll({
     mode: 'live',
     settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
@@ -1306,8 +1404,66 @@ test('composer-overlay.js separates 5H/7D dots, centers pill geometrically with 
     context: { currentTokens: 0, contextLimit: 200_000, latestCacheHitRate: null },
     accounts: { accounts: [], currentSession: null },
   });
-  assert.equal(cRingArc.getAttribute('class'), 'ctx-ring-arc empty');
-  assert.equal(cRingArc.getAttribute('stroke-dashoffset'), '40.84');
+  assert.equal(q5hSeg.className, 'u-pod');
+  assert.equal(q5hRing.getAttribute('data-tone'), 'cold');
+  assert.equal(q5hRingNum.textContent, '--');
+  assert.equal(cSeg.className, 'u-pod');
+  assert.equal(cRing.getAttribute('data-tone'), 'blue');
+  assert.equal(cRing.style.background, 'rgba(var(--rgb-blue), var(--ring-track-a))');
+  assert.equal(cRingNum.textContent, '0');
+
+  // 5b. Live 1-second clock & Release update dot/banner toggling
+  const popHost = doc.getElementById('agy-gauge-popover-host');
+  assert.ok(popHost);
+  const popUpdatedAt = popHost.shadowRoot.getElementById('popUpdatedAt');
+  assert.match(popUpdatedAt.textContent, /^\d{2}:\d{2}:\d{2}$/, 'clock should initialize immediately');
+  popUpdatedAt.textContent = '00:00:00';
+  const tickEntry = capturedIntervals.find((c) => c.ms === 1000);
+  assert.ok(tickEntry, 'should register a 1000ms live clock interval');
+  tickEntry.fn();
+  assert.match(popUpdatedAt.textContent, /^\d{2}:\d{2}:\d{2}$/);
+  assert.notEqual(popUpdatedAt.textContent, '00:00:00', '1s interval should refresh live clock');
+
+  const pillUpdateDot = pillHost.shadowRoot.getElementById('pillUpdateDot');
+  const popUpdateBanner = popHost.shadowRoot.getElementById('popUpdateBanner');
+  win.__AGY_GAUGE_OVERLAY__.renderAll({
+    mode: 'live',
+    settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
+    quota: { buckets: [] },
+    context: { currentTokens: 0, contextLimit: 200_000, latestCacheHitRate: null },
+    accounts: { accounts: [], currentSession: null },
+    update: {
+      currentVersion: '0.3.0',
+      hasUpdate: true,
+      dismissed: false,
+      canSelfInstall: true,
+      latestRelease: {
+        version: '0.4.0',
+        summaryLine: '新增 Release 自动更新与每秒时钟',
+        htmlUrl: 'https://github.com/zhyx01/agy-gauge/releases/tag/v0.4.0',
+      },
+    },
+  });
+  assert.equal(pillUpdateDot.classList.contains('hidden'), false, 'pill update dot should show when update available');
+  assert.equal(popUpdateBanner.classList.contains('show'), true, 'popover update banner should show');
+  assert.ok(pillUpdateDot.getAttribute('data-tip').includes('v0.4.0'));
+
+  win.__AGY_GAUGE_OVERLAY__.renderAll({
+    mode: 'live',
+    settings: { quotaWarnPercent: 30, quotaDangerPercent: 15, contextWarnTokens: 80_000, contextDangerTokens: 120_000, showComposerPill: true },
+    quota: { buckets: [] },
+    context: { currentTokens: 0, contextLimit: 200_000, latestCacheHitRate: null },
+    accounts: { accounts: [], currentSession: null },
+    update: {
+      currentVersion: '0.3.0',
+      hasUpdate: true,
+      dismissed: true,
+      canSelfInstall: true,
+      latestRelease: { version: '0.4.0', summaryLine: 'x', htmlUrl: 'https://github.com/zhyx01/agy-gauge/releases/tag/v0.4.0' },
+    },
+  });
+  assert.equal(pillUpdateDot.classList.contains('hidden'), true, 'dismissed update should hide pill dot');
+  assert.equal(popUpdateBanner.classList.contains('show'), false, 'dismissed update should hide banner');
 
   // 6. destroy() restores toolbar position and cleans up below-bar
   win.__AGY_GAUGE_DESTROY__();
@@ -1391,7 +1547,612 @@ test('HTTP server serves /preview, /settings-modal.js, /composer-overlay.js, and
     }).then((r) => r.json());
     assert.equal(swRes.ok, true);
     assert.equal(swRes.activeAccountId, 'mock_acc_2');
+
+    const prepRes = await fetch(`http://127.0.0.1:${port}/api/accounts/prepare-add?mock=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: '备用 Pro' }),
+    }).then((r) => r.json());
+    assert.equal(prepRes.ok, true);
+
+    const renameRes = await fetch(`http://127.0.0.1:${port}/api/accounts/rename?mock=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'mock_acc_1', label: '主 Pro' }),
+    }).then((r) => r.json());
+    assert.equal(renameRes.ok, true);
+
+    const usageRes = await fetch(`http://127.0.0.1:${port}/api/usage?range=all&mock=1`).then((r) => r.json());
+    assert.equal(usageRes.source, 'mock');
+    assert.equal(usageRes.range, 'all');
+    assert.ok(usageRes.totals.totalTokens > 0);
+    assert.ok(usageRes.byModel.length > 0);
+    assert.ok(usageRes.byDay.length >= 7);
+    assert.ok(usageRes.cacheAnomalies.totalCount >= 2);
+    assert.ok(usageRes.cacheAnomalies.clearedCount >= 1);
+    assert.ok(usageRes.cacheAnomalies.droppedCount >= 1);
+    assert.ok(usageRes.cacheAnomalies.wastedInputTokens > 0);
   } finally {
     server.close();
   }
+});
+
+test('parseQuotaSummaryResponse parses RetrieveUserQuotaSummary 5H+7D (including <6h 7D reset) and heals stale 5H via RPC', () => {
+  const now = Date.now();
+  const stale5hIso = new Date(now - 20 * 60 * 1000).toISOString();
+  const fresh5hIso = new Date(now + 4 * 3600 * 1000).toISOString();
+  const nearWeeklyIso = new Date(now + 3 * 3600 * 1000).toISOString(); // < 6h left on 7D window!
+  const farWeeklyIso = new Date(now + 68 * 3600 * 1000).toISOString();
+
+  const rawSummary = {
+    response: {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          description: 'Models within this group: Gemini Neon, Gemini Carbon',
+          buckets: [
+            {
+              bucketId: 'gemini-weekly',
+              window: 'weekly',
+              remainingFraction: 0.4512,
+              resetTime: nearWeeklyIso,
+            },
+            {
+              bucketId: 'gemini-5h',
+              window: '5h',
+              remainingFraction: 0.934,
+              resetTime: stale5hIso,
+            },
+          ],
+        },
+        {
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Opus 5.5',
+          buckets: [
+            {
+              bucketId: '3p-weekly',
+              window: 'weekly',
+              remainingFraction: 0.3972,
+              resetTime: farWeeklyIso,
+            },
+            {
+              bucketId: '3p-5h',
+              window: '5h',
+              remainingFraction: 1,
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const summary = parseQuotaSummaryResponse(rawSummary, null, { planName: 'Google AI Pro', aiCredits: 500 });
+  assert.equal(summary.source, 'ls-quota-summary');
+  assert.equal(summary.buckets.length, 2);
+  assert.equal(summary.buckets[0].weeklyPercent, 45.1);
+  assert.equal(summary.buckets[0].weeklyResetTime, nearWeeklyIso);
+  assert.equal(summary.buckets[0].windowType, '5H+7D');
+  assert.ok(summary.buckets[0].weeklySecondsUntilReset > 2 * 3600 && summary.buckets[0].weeklySecondsUntilReset <= 3 * 3600 + 5);
+  assert.equal(summary.buckets[1].fiveHourPercent, 100);
+  assert.equal(summary.buckets[1].fiveHourResetTime, null);
+  assert.equal(summary.buckets[1].weeklyPercent, 39.7);
+
+  // Merge with fresher GetUserStatus 5H -> stale past 5H gets healed while 7D stays intact
+  const rpcQuota = parseUserStatusQuota(
+    {
+      userStatus: {
+        userTier: { name: 'Google AI Pro' },
+        planStatus: { availablePromptCredits: 500 },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: 'Gemini Neon (High)', quotaInfo: { remainingFraction: 0.868, resetTime: fresh5hIso } },
+          ],
+        },
+      },
+    },
+    null,
+  );
+  const merged = mergeQuotaSources(rpcQuota, summary);
+  assert.equal(merged.source, 'ls-rpc+quota-summary');
+  assert.equal(merged.buckets[0].fiveHourPercent, 86.8);
+  assert.equal(merged.buckets[0].fiveHourResetTime, fresh5hIso);
+  assert.equal(merged.buckets[0].weeklyPercent, 45.1);
+  assert.equal(merged.buckets[0].weeklyResetTime, nearWeeklyIso);
+});
+
+test('AccountManager isolates plugin OAuth targets, unwraps go-keyring-base64, clears scope, and supports prepareAddAccount + rename + reconcile', async () => {
+  assert.equal(isAntigravityAuthTarget('gemini:antigravity'), true);
+  assert.equal(isAntigravityAuthTarget('gemini:antigravity-unified'), true);
+  assert.equal(isAntigravityAuthTarget('gemini:antigravity-u1234'), true);
+  assert.equal(isAntigravityAuthTarget('antigravity.plugins:uf407150651db43b1/oauth2:7df3395843dd0845@1'), false);
+  assert.equal(isAntigravityAuthTarget('antigravity-remote-control:mesh-client-identity-antigravity-abc'), false);
+
+  const innerJson = JSON.stringify({
+    token: { refresh_token: 'rt-wrapped-1', access_token: 'at-1' },
+    id_token_email: 'pro1@gmail.com',
+  });
+  const goKeyringBlob = Buffer.from(
+    `go-keyring-base64:${Buffer.from(innerJson, 'utf8').toString('base64')}`,
+    'utf8',
+  ).toString('base64');
+  const meta = parseCredentialBlobMeta(goKeyringBlob);
+  assert.equal(meta.email, 'pro1@gmail.com');
+  assert.equal(meta.hasUsableToken, true);
+  assert.ok(meta.refreshHash.length === 12);
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-home-'));
+  const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-appdata-'));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-vault-'));
+  const agyDir = path.join(tmpAppData, 'Antigravity');
+  fs.mkdirSync(agyDir, { recursive: true });
+  const appStorageFile = path.join(agyDir, 'app_storage.json');
+  const scopeFile = path.join(agyDir, 'credential-user-scope');
+  fs.writeFileSync(
+    appStorageFile,
+    JSON.stringify({
+      'agy.onboarding.lastLoginUsername': 'pro1@gmail.com',
+      'agy.onboarding.lastLoginIsGcpTos': 'false',
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(scopeFile, 'scope-1', 'utf8');
+
+  const winStore = new Map([
+    ['gemini:antigravity', { userName: 'antigravity', b64: goKeyringBlob }],
+    ['antigravity.plugins:u1/oauth2:github', { userName: 'gh', b64: Buffer.from('{"secret":"GH"}').toString('base64') }],
+  ]);
+  const deleted = [];
+  const credBridge = {
+    read: async (t) => winStore.get(t)?.b64 || null,
+    enumAll: async () => Object.fromEntries(winStore.entries()),
+    write: async (b64, userName, target) => {
+      winStore.set(target, { userName, b64 });
+      return true;
+    },
+    remove: async (t) => {
+      deleted.push(t);
+      winStore.delete(t);
+      return true;
+    },
+  };
+
+  const mgr = new AccountManager({
+    dataDir: tmpData,
+    homeDir: tmpHome,
+    appDataDir: tmpAppData,
+    credBridge,
+    relaunchFn: async () => ({ restarted: true, reason: 'mock' }),
+  });
+
+  // First-run reconcile auto-captures primary Pro account and ignores plugin OAuth
+  const rec1 = await mgr.reconcileLiveSession({ email: 'pro1@gmail.com', planName: 'Google AI Pro' });
+  assert.equal(rec1.status, 'auto-captured-initial');
+  assert.equal(mgr.vault.accounts.length, 1);
+
+  // Rename account
+  mgr.renameAccount(mgr.vault.accounts[0].id, '主力 Pro');
+  assert.equal(mgr.vault.accounts[0].label, '主力 Pro');
+
+  // Prepare adding 2nd Pro account: protects account 1, clears ONLY gemini:antigravity* + scope, preserves GitHub plugin OAuth!
+  const prep = await mgr.prepareAddAccount({ label: '备用 Pro', email: 'pro1@gmail.com', restartDesktop: false });
+  assert.equal(prep.ok, true);
+  assert.equal(prep.backedUpEmail, 'pro1@gmail.com');
+  assert.equal(fs.existsSync(scopeFile), false, 'credential-user-scope should be cleared');
+  assert.equal(winStore.has('gemini:antigravity'), false);
+  assert.equal(winStore.has('antigravity.plugins:u1/oauth2:github'), true, 'plugin OAuth must never be deleted');
+
+  // Simulate user logging into 2nd Pro account -> reconcile auto-captures with pending alias!
+  const pro2Blob = Buffer.from(
+    JSON.stringify({ token: { refresh_token: 'rt-2' }, id_token_email: 'pro2@gmail.com' }),
+    'utf8',
+  ).toString('base64');
+  winStore.set('gemini:antigravity', { userName: 'antigravity', b64: pro2Blob });
+  const rec2 = await mgr.reconcileLiveSession({ email: 'pro2@gmail.com', planName: 'Google AI Pro' });
+  assert.equal(rec2.status, 'auto-captured-new');
+  assert.equal(mgr.vault.accounts.length, 2);
+  const acc2 = mgr.vault.accounts.find((a) => a.email === 'pro2@gmail.com');
+  assert.equal(acc2.label, '备用 Pro');
+  assert.equal(mgr.vault.pendingAdd, null);
+
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+  fs.rmSync(tmpAppData, { recursive: true, force: true });
+  fs.rmSync(tmpData, { recursive: true, force: true });
+});
+
+test('relaunch-worker performs post-exit credential write, scope cleanup, app_storage patch, and env scrubbing', async () => {
+  const csv = [
+    '"System Idle Process","0","Services","0","8 K"',
+    '"Antigravity.exe","1234","Console","1","120,000 K"',
+    '"language_server_windows_x64.exe","5678","Console","1","80,000 K"',
+  ].join('\r\n');
+  assert.deepEqual(parseTasklistCsv(csv), [1234, 5678]);
+
+  const scrubbed = buildCleanLaunchEnv({
+    PATH: 'C:\\Windows',
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_OPTIONS: '--max-old-space-size=4096',
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000',
+    ANTIGRAVITY_CSRF_TOKEN: 'secret',
+    ANTIGRAVITY_SIDECAR_WEB_PORT: '18765',
+  });
+  assert.equal(scrubbed.PATH, 'C:\\Windows');
+  assert.equal(scrubbed.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(scrubbed.ANTIGRAVITY_LS_ADDRESS, undefined);
+  assert.equal(scrubbed.ANTIGRAVITY_SIDECAR_WEB_PORT, undefined);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-worker-test-'));
+  const fakeExe = path.join(tmpDir, 'Antigravity.exe');
+  fs.writeFileSync(fakeExe, '', 'utf8');
+  const scopeFile = path.join(tmpDir, 'credential-user-scope');
+  fs.writeFileSync(scopeFile, 'old-scope', 'utf8');
+  const appStorage = path.join(tmpDir, 'app_storage.json');
+  fs.writeFileSync(
+    appStorage,
+    JSON.stringify({
+      'agy.onboarding.lastLoginUsername': 'old@gmail.com',
+      'agy.onboarding.lastLoginIsGcpTos': 'false',
+      'user.theme': 'dark',
+    }),
+    'utf8',
+  );
+  const ackPath = path.join(tmpDir, 'relaunch-ack.json');
+  const jobPath = path.join(tmpDir, 'job.json');
+  const switchId = '11111111-2222-3333-4444-555555555555';
+  const order = [];
+  let appRunning = true;
+  let lsRunning = true;
+
+  fs.writeFileSync(
+    jobPath,
+    JSON.stringify({
+      format: 1,
+      mode: 'switch',
+      nonce: 'abcdef1234567890',
+      switchId,
+      requestedAt: Date.now(),
+      targetExe: fakeExe,
+      launchArgs: ['--remote-debugging-port=9222'],
+      ackPath,
+      targetEmail: 'new@gmail.com',
+      targetIsGcpTos: true,
+      targetSlot: 'classic',
+      winCredEntries: [{ target: 'gemini:antigravity', userName: 'antigravity', b64: 'YWJj' }],
+      deleteTargets: ['gemini:antigravity-unified'],
+      clearScopePaths: [scopeFile],
+      appStoragePath: appStorage,
+    }),
+    'utf8',
+  );
+
+  const res = await runRelaunchWorker(jobPath, {
+    settleMs: 1,
+    gracefulTimeoutMs: 50,
+    forceTimeoutMs: 50,
+    writerTimeoutMs: 50,
+    postExitSettleMs: 1,
+    verifyDelayMs: 1,
+    pollMs: 5,
+    allowAnyTargetForTest: true,
+    listAppPids: () => (appRunning ? [1001] : []),
+    listLsPids: () => (lsRunning ? [2002] : []),
+    listWriterPids: () => (appRunning || lsRunning ? [1001] : []),
+    gracefulClose: (pids) => {
+      order.push(`close:${pids.join(',')}`);
+      if (pids.includes(1001)) appRunning = false;
+      if (pids.includes(2002)) lsRunning = false;
+    },
+    forceKill: () => {},
+    writeWinCred: async (b64, user, target) => {
+      assert.equal(appRunning, false, 'must write WinCred ONLY after Antigravity exited');
+      assert.equal(lsRunning, false, 'must write WinCred ONLY after language_server exited');
+      order.push(`write:${target}`);
+      return true;
+    },
+    deleteWinCred: async (target) => {
+      order.push(`del:${target}`);
+      return true;
+    },
+    spawnProcess: (exe, args) => {
+      order.push(`spawn:${path.basename(exe)}:${args.join(' ')}`);
+      return { pid: process.pid, unref() {}, on() {} };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(fs.existsSync(jobPath), false, 'temporary job file must be scrubbed');
+  assert.equal(fs.existsSync(scopeFile), false, 'scope file must be deleted after exit');
+  const patchedStorage = JSON.parse(fs.readFileSync(appStorage, 'utf8'));
+  assert.equal(patchedStorage['agy.onboarding.lastLoginUsername'], 'new@gmail.com');
+  assert.equal(patchedStorage['agy.onboarding.lastLoginIsGcpTos'], 'true');
+  assert.equal(patchedStorage['user.theme'], 'dark');
+  assert.ok(order.indexOf('close:1001') < order.indexOf('write:gemini:antigravity'));
+  assert.ok(order.indexOf('write:gemini:antigravity') < order.indexOf('spawn:Antigravity.exe:--remote-debugging-port=9222'));
+  const ack = JSON.parse(fs.readFileSync(ackPath, 'utf8'));
+  assert.equal(ack.appliedSwitchId, switchId);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('UsageAnalytics decodes protobuf SQLite conversation DBs, filters ranges, and preserves archive', async () => {
+  // Build minimal valid protobuf buffers matching CortexStepGeneratorMetadata & steps.metadata
+  const encVarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const encFieldVarint = (num, val) => Buffer.concat([encVarint((num << 3) | 0), encVarint(val)]);
+  const encFieldBytes = (num, buf) => Buffer.concat([encVarint((num << 3) | 2), encVarint(buf.length), buf]);
+  const encFieldStr = (num, str) => encFieldBytes(num, Buffer.from(str, 'utf8'));
+
+  const makeGenBlob = ({ model, input, cacheRead, output, thinking, stepIdx, reqId }) => {
+    const usage = Buffer.concat([
+      encFieldVarint(2, input),
+      encFieldVarint(3, output),
+      encFieldVarint(5, cacheRead),
+      encFieldVarint(9, thinking),
+    ]);
+    const reqEntry = Buffer.concat([encFieldStr(1, 'request_id'), encFieldStr(2, reqId)]);
+    const chat = Buffer.concat([
+      encFieldBytes(4, usage),
+      encFieldBytes(20, reqEntry),
+      encFieldStr(21, model),
+    ]);
+    return Buffer.concat([encFieldBytes(1, chat), encFieldVarint(2, stepIdx)]);
+  };
+
+  const makeStepMeta = (tsMs) => {
+    const ts = encFieldVarint(1, Math.floor(tsMs / 1000));
+    return encFieldBytes(8, ts);
+  };
+
+  const sampleBlob = makeGenBlob({
+    model: 'gemini-4-neon',
+    input: 10_000,
+    cacheRead: 80_000,
+    output: 2_000,
+    thinking: 500,
+    stepIdx: 1,
+    reqId: 'req-test-1',
+  });
+  const decoded = decodeGenerationMetadata(sampleBlob);
+  assert.equal(decoded.modelName, 'gemini-4-neon');
+  assert.equal(decoded.inputTokens, 10_000);
+  assert.equal(decoded.cacheReadTokens, 80_000);
+  assert.equal(decoded.outputTokens, 2_000);
+  assert.equal(decoded.thinkingTokens, 500);
+  assert.equal(decoded.requestId, 'req-test-1');
+
+  const sqlite = await import('node:sqlite');
+  const tmpConvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-usage-conv-'));
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-usage-data-'));
+  const dbPath = path.join(tmpConvDir, 'conv-alpha.db');
+  const db = new sqlite.DatabaseSync(dbPath);
+  const nowMs = Date.now();
+  const tenDaysAgoMs = nowMs - 10 * 86_400_000;
+  try {
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, makeStepMeta(nowMs - 60_000));
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, makeStepMeta(tenDaysAgoMs));
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, sampleBlob);
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+      1,
+      makeGenBlob({
+        model: 'claude-opus-5-5',
+        input: 5_000,
+        cacheRead: 15_000,
+        output: 1_000,
+        thinking: 200,
+        stepIdx: 2,
+        reqId: 'req-test-2',
+      }),
+    );
+  } finally {
+    db.close();
+  }
+
+  const analytics = new UsageAnalytics({ dataDir: tmpDataDir, conversationDirs: [tmpConvDir] });
+  const allSummary = analytics.getSummary({ range: 'all', bypassCache: true });
+  assert.equal(allSummary.sqliteAvailable, true);
+  assert.equal(allSummary.totals.totalTokens, 113_000);
+  assert.equal(allSummary.totals.inputTokens, 15_000);
+  assert.equal(allSummary.totals.cacheReadTokens, 95_000);
+  assert.equal(allSummary.totals.outputTokens, 3_000);
+  assert.equal(allSummary.totals.thinkingTokens, 700);
+  assert.equal(allSummary.totals.requestCount, 2);
+  assert.equal(allSummary.totals.conversationCount, 1);
+  assert.equal(allSummary.byModel.length, 2);
+  assert.equal(allSummary.byModel[0].displayName, 'Gemini 4 Neon');
+  assert.equal(allSummary.byModel[1].displayName, 'Claude Opus 5.5');
+
+  const todaySummary = analytics.getSummary({ range: 'today' });
+  assert.equal(todaySummary.totals.totalTokens, 92_000);
+  assert.equal(todaySummary.totals.requestCount, 1);
+
+  // Even if the original .db is later removed, persisted archive preserves totals
+  fs.unlinkSync(dbPath);
+  const afterPrune = analytics.getSummary({ range: 'all', bypassCache: true });
+  assert.equal(afterPrune.totals.totalTokens, 113_000);
+
+  // Direct aggregation sanity check
+  const emptyAgg = aggregateUsageEvents([], { range: '7d' });
+  assert.equal(emptyAgg.totals.totalTokens, 0);
+  assert.equal(emptyAgg.byDay.length, 7);
+
+  fs.rmSync(tmpConvDir, { recursive: true, force: true });
+  fs.rmSync(tmpDataDir, { recursive: true, force: true });
+});
+
+test('detectCacheAnomalies flags cleared, dropped, and missed warm-window turns while ignoring cold gaps', () => {
+  const t0 = Date.now() - 600_000;
+  const events = [
+    // Normal warm hit baseline
+    { id: 'e1', conversationId: 'c1', timestampMs: t0, model: 'gemini-4-neon', inputTokens: 4_000, cacheReadTokens: 96_000, outputTokens: 1_000 },
+    // 1) Normal warm continuation (NOT anomalous)
+    { id: 'e2', conversationId: 'c1', timestampMs: t0 + 30_000, model: 'gemini-4-neon', inputTokens: 3_000, cacheReadTokens: 99_000, outputTokens: 1_000 },
+    // 2) Dropped hit rate: 97.1% -> 8.0% within 40s
+    { id: 'e3', conversationId: 'c1', timestampMs: t0 + 70_000, model: 'gemini-4-neon', inputTokens: 115_000, cacheReadTokens: 10_000, outputTokens: 1_000 },
+    // 3) Re-warmed turn
+    { id: 'e4', conversationId: 'c1', timestampMs: t0 + 100_000, model: 'gemini-4-neon', inputTokens: 5_000, cacheReadTokens: 120_000, outputTokens: 1_000 },
+    // 4) Cleared cache: 96% -> 0% within 25s
+    { id: 'e5', conversationId: 'c1', timestampMs: t0 + 125_000, model: 'gemini-4-neon', inputTokens: 130_000, cacheReadTokens: 0, outputTokens: 1_000 },
+    // 5) Consecutive missed: still 0 cacheRead 20s later on cache-capable model
+    { id: 'e6', conversationId: 'c1', timestampMs: t0 + 145_000, model: 'gemini-4-neon', inputTokens: 135_000, cacheReadTokens: 0, outputTokens: 1_000 },
+    // 6) Cold gap (> 3 min later) -> NOT flagged as anomaly
+    { id: 'e7', conversationId: 'c1', timestampMs: t0 + 400_000, model: 'gemini-4-neon', inputTokens: 140_000, cacheReadTokens: 0, outputTokens: 1_000 },
+  ];
+
+  const anom = detectCacheAnomalies(events);
+  assert.equal(anom.totalCount, 3);
+  assert.equal(anom.droppedCount, 1);
+  assert.equal(anom.clearedCount, 1);
+  assert.equal(anom.missedCount, 1);
+  assert.equal(anom.evaluatedTurns, 5);
+  assert.ok(anom.wastedInputTokens > 250_000);
+  assert.equal(anom.items.length, 3);
+  assert.equal(anom.recent.length, 3);
+  assert.ok(anom.items.every((a) => typeof a.reason === 'string' && a.reason.length > 0 && a.curTotalInputTokens > 0));
+
+  const agg = aggregateUsageEvents(events, { range: 'all' });
+  assert.equal(agg.cacheAnomalies.totalCount, 3);
+  assert.equal(agg.cacheAnomalies.items.length, 3);
+  assert.equal(agg.byModel[0].anomalyCount, 3);
+
+  // Verify both UI panels provide standalone anomaly sub-view & item detail toggle
+  const overlaySrc = fs.readFileSync(path.resolve(process.cwd(), 'sidecars/monitor/ui/composer-overlay.js'), 'utf8');
+  const modalSrc = fs.readFileSync(path.resolve(process.cwd(), 'sidecars/monitor/ui/settings-modal.js'), 'utf8');
+  assert.ok(overlaySrc.includes('data-usage-subview="anomalies"'));
+  assert.ok(overlaySrc.includes('data-anom-toggle='));
+  assert.ok(modalSrc.includes('data-m-usage-subview="anomalies"'));
+  assert.ok(modalSrc.includes('data-m-anom-toggle='));
+});
+
+test('relaunch-antigravity.cmd exists and targets relaunch-worker.mjs with standard relaunch-job.json', () => {
+  const cmdPath = path.resolve(process.cwd(), 'sidecars/monitor/lib/relaunch-antigravity.cmd');
+  assert.ok(fs.existsSync(cmdPath), 'relaunch-antigravity.cmd should exist');
+  const content = fs.readFileSync(cmdPath, 'utf8');
+  assert.ok(content.includes('relaunch-worker.mjs'));
+  assert.ok(content.includes('relaunch-job.json'));
+});
+
+test('UpdateManager checks GitHub Releases, dismisses versions, safely self-updates runtime dir, and blocks git repo overwrite', async () => {
+  assert.deepEqual(parseSemver('v0.4.1'), [0, 4, 1]);
+  assert.equal(compareSemver('0.4.0', '0.3.9'), 1);
+  assert.equal(compareSemver('0.3.0', 'v0.3.0'), 0);
+  assert.equal(compareSemver('0.2.9', '0.3.0'), -1);
+
+  const norm = normalizeGithubRelease({
+    tag_name: 'v0.4.0',
+    name: 'v0.4.0 Release',
+    body: '## Highlights\n- 新增多机更新提醒\n- 每秒实时时钟',
+    html_url: 'https://github.com/zhyx01/agy-gauge/releases/tag/v0.4.0',
+    zipball_url: 'https://api.github.com/repos/zhyx01/agy-gauge/zipball/v0.4.0',
+    assets: [
+      {
+        name: 'agy-gauge-0.4.0.zip',
+        browser_download_url: 'https://github.com/zhyx01/agy-gauge/releases/download/v0.4.0/agy-gauge-0.4.0.zip',
+      },
+    ],
+  });
+  assert.equal(norm.version, '0.4.0');
+  assert.equal(norm.summaryLine, 'Highlights');
+  assert.ok(norm.zipUrl.endsWith('/agy-gauge-0.4.0.zip'));
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-upd-data-'));
+  const tmpPlugin = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-upd-plugin-'));
+  fs.mkdirSync(path.join(tmpPlugin, 'sidecars', 'monitor'), { recursive: true });
+  fs.writeFileSync(path.join(tmpPlugin, 'plugin.json'), JSON.stringify({ name: 'agy-gauge', version: '0.3.0' }), 'utf8');
+  fs.writeFileSync(path.join(tmpPlugin, 'sidecars', 'monitor', 'server.mjs'), '// old v0.3.0\n', 'utf8');
+  fs.writeFileSync(path.join(tmpPlugin, 'sidecars', 'monitor', 'sidecar.json'), '{"preserve":true}\n', 'utf8');
+
+  let fetchCalls = 0;
+  let installedCallbackVersion = '';
+  const mgr = new UpdateManager({
+    dataDir: tmpData,
+    pluginRoot: tmpPlugin,
+    fetchReleaseFn: async () => {
+      fetchCalls += 1;
+      return {
+        tag_name: 'v0.4.0',
+        name: 'v0.4.0',
+        body: '修复并新增 Release 更新提醒',
+        html_url: 'https://github.com/zhyx01/agy-gauge/releases/tag/v0.4.0',
+        zipball_url: 'https://api.github.com/repos/zhyx01/agy-gauge/zipball/v0.4.0',
+      };
+    },
+    downloadZipFn: async (_url, zipPath) => {
+      fs.writeFileSync(zipPath, Buffer.from('PK\x03\x04mockzip'));
+    },
+    extractZipFn: async (_zipPath, extractDir) => {
+      const nested = path.join(extractDir, 'zhyx01-agy-gauge-abc123');
+      fs.mkdirSync(path.join(nested, 'sidecars', 'monitor'), { recursive: true });
+      fs.writeFileSync(path.join(nested, 'plugin.json'), JSON.stringify({ name: 'agy-gauge', version: '0.4.0' }), 'utf8');
+      fs.writeFileSync(path.join(nested, 'sidecars', 'monitor', 'server.mjs'), '// upgraded v0.4.0\n', 'utf8');
+    },
+    onInstallComplete: ({ installedVersion }) => {
+      installedCallbackVersion = installedVersion;
+    },
+  });
+
+  // 1. Check detects newer release & TTL caches subsequent non-forced call
+  const st1 = await mgr.checkForUpdates({ force: false });
+  assert.equal(fetchCalls, 1);
+  assert.equal(st1.checking, false);
+  assert.equal(st1.hasUpdate, true);
+  assert.equal(st1.currentVersion, '0.3.0');
+  assert.equal(st1.latestRelease.version, '0.4.0');
+  assert.equal(st1.canSelfInstall, true);
+
+  await mgr.checkForUpdates({ force: false });
+  assert.equal(fetchCalls, 1, 'should respect 6h TTL when force=false');
+
+  // 2. Dismiss persists
+  const stDismiss = mgr.dismissVersion('0.4.0');
+  assert.equal(stDismiss.dismissed, true);
+  const reloaded = new UpdateManager({ dataDir: tmpData, pluginRoot: tmpPlugin });
+  assert.equal(reloaded.getPublicStatus().dismissed, true);
+
+  // 3. Self-update extracts & copies files while preserving sidecar.json
+  const installRes = await mgr.installLatestRelease();
+  assert.equal(installRes.ok, true);
+  assert.equal(installRes.installing, false);
+  assert.equal(installRes.installedVersion, '0.4.0');
+  assert.equal(installedCallbackVersion, '0.4.0');
+  assert.equal(installRes.hasUpdate, false);
+  assert.equal(fs.readFileSync(path.join(tmpPlugin, 'sidecars', 'monitor', 'server.mjs'), 'utf8'), '// upgraded v0.4.0\n');
+  assert.equal(fs.readFileSync(path.join(tmpPlugin, 'sidecars', 'monitor', 'sidecar.json'), 'utf8'), '{"preserve":true}\n');
+
+  // 4. Git repo protection refuses self-overwrite
+  fs.mkdirSync(path.join(tmpPlugin, '.git'), { recursive: true });
+  assert.equal(mgr.getPublicStatus().canSelfInstall, false);
+  await assert.rejects(() => mgr.installLatestRelease(), /源码 Git 目录/);
+
+  // 5. HTTP endpoints (/api/status, /api/update/check, /api/update/dismiss)
+  const server = createServer({ customUpdateManager: mgr });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const statusRes = await fetch(`http://127.0.0.1:${port}/api/status?mock=1`).then((r) => r.json());
+    assert.equal(statusRes.update.currentVersion, '0.4.0');
+
+    const checkRes = await fetch(`http://127.0.0.1:${port}/api/update/check?refresh=1`).then((r) => r.json());
+    assert.equal(checkRes.ok, true);
+    assert.equal(checkRes.hasUpdate, false);
+
+    const dismissRes = await fetch(`http://127.0.0.1:${port}/api/update/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: '0.4.0' }),
+    }).then((r) => r.json());
+    assert.equal(dismissRes.ok, true);
+  } finally {
+    server.close();
+  }
+
+  fs.rmSync(tmpData, { recursive: true, force: true });
+  fs.rmSync(tmpPlugin, { recursive: true, force: true });
 });

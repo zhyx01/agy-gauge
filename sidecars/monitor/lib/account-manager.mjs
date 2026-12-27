@@ -4,13 +4,27 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const WIN_CRED_CLASSIC_TARGET = 'gemini:antigravity';
 const WIN_CRED_UNIFIED_TARGET = 'gemini:antigravity-unified';
 const WIN_CRED_CLASSIC_USER = 'antigravity';
 const WIN_CRED_UNIFIED_USER = 'antigravity-unified';
+const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:';
+const PENDING_SWITCH_TTL_MS = 5 * 60 * 1000;
+const PENDING_ADD_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * Strict whitelist for Antigravity Google OAuth Windows Credential Manager targets.
+ * Explicitly excludes plugin OAuth tokens (e.g. antigravity.plugins:*) and mesh identities.
+ */
+export function isAntigravityAuthTarget(targetName) {
+  if (!targetName || typeof targetName !== 'string') return false;
+  return /^gemini:antigravity(?:-unified)?(?:-[A-Za-z0-9._-]{1,64})?$/i.test(targetName.trim());
+}
 
 function defaultTokenFilePaths(homeDir = os.homedir()) {
   return [
@@ -67,34 +81,125 @@ function decodeJwtEmail(jwtStr) {
   return '';
 }
 
-function parseCredentialBlobMeta(b64) {
+function hashShort(input) {
+  if (!input) return '';
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input).trim(), 'utf8');
+  if (buf.length === 0) return '';
+  return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+}
+
+function unwrapCredentialText(text, depth = 0) {
+  if (!text || depth > 2) return '';
+  const trimmed = String(text).trim();
+  if (trimmed.startsWith(GO_KEYRING_B64_PREFIX)) {
+    const inner = trimmed.slice(GO_KEYRING_B64_PREFIX.length).trim();
+    if (!inner) return '';
+    try {
+      const decoded = Buffer.from(inner, 'base64').toString('utf8');
+      return unwrapCredentialText(decoded, depth + 1);
+    } catch {
+      return '';
+    }
+  }
+  return trimmed;
+}
+
+export function parseCredentialBlobMeta(b64) {
   if (!b64 || typeof b64 !== 'string') {
-    return { parsed: null, email: '', hasUsableToken: false, isUnified: false };
+    return { parsed: null, email: '', hasUsableToken: false, isUnified: false, refreshHash: '', credHash: '' };
   }
   try {
-    const text = Buffer.from(b64, 'base64').toString('utf8').trim();
-    if (!text) return { parsed: null, email: '', hasUsableToken: false, isUnified: false };
+    const rawBytes = Buffer.from(b64, 'base64');
+    const credHash = hashShort(rawBytes);
+    const text = unwrapCredentialText(rawBytes.toString('utf8'), 0);
+    if (!text) {
+      return { parsed: null, email: '', hasUsableToken: false, isUnified: false, refreshHash: '', credHash };
+    }
     const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object') {
-      return { parsed: null, email: extractEmailFromText(text), hasUsableToken: text.length > 10, isUnified: false };
+      return {
+        parsed: null,
+        email: extractEmailFromText(text),
+        hasUsableToken: text.length > 10,
+        isUnified: false,
+        refreshHash: '',
+        credHash,
+      };
     }
-    const email =
+    let email =
       (typeof parsed.id_token_email === 'string' && parsed.id_token_email.includes('@')
         ? parsed.id_token_email.trim()
         : '') ||
       decodeJwtEmail(parsed.id_token) ||
       (typeof parsed.email === 'string' && parsed.email.includes('@') ? parsed.email.trim() : '');
-    const hasUsableToken = Boolean(
-      parsed.token?.refresh_token ||
-        parsed.token?.access_token ||
-        parsed.refresh_token ||
-        parsed.access_token,
-    );
-    const isUnified = Boolean(parsed.unified === true);
-    return { parsed, email, hasUsableToken, isUnified };
+    let refreshToken =
+      (parsed.token && typeof parsed.token === 'object' ? parsed.token.refresh_token : '') ||
+      (typeof parsed.refresh_token === 'string' ? parsed.refresh_token : '');
+    let accessToken =
+      (parsed.token && typeof parsed.token === 'object' ? parsed.token.access_token : '') ||
+      (typeof parsed.access_token === 'string' ? parsed.access_token : '');
+    let isUnified = Boolean(parsed.unified === true);
+
+    // Support nested base64-encoded token wrapper if present
+    if ((!email || !refreshToken) && typeof parsed.token === 'string' && parsed.token.length > 16) {
+      try {
+        const innerMeta = parseCredentialBlobMeta(parsed.token);
+        if (!email && innerMeta.email) email = innerMeta.email;
+        if (!refreshToken && innerMeta.refreshHash) {
+          return {
+            parsed,
+            email,
+            hasUsableToken: true,
+            isUnified: isUnified || innerMeta.isUnified,
+            refreshHash: innerMeta.refreshHash,
+            credHash,
+          };
+        }
+      } catch {
+        // ignore nested wrapper
+      }
+    }
+
+    const hasUsableToken = Boolean(refreshToken || accessToken);
+    const refreshHash = refreshToken ? hashShort(refreshToken) : '';
+    return { parsed, email, hasUsableToken, isUnified, refreshHash, credHash };
   } catch {
-    return { parsed: null, email: '', hasUsableToken: b64.length > 16, isUnified: false };
+    return {
+      parsed: null,
+      email: '',
+      hasUsableToken: b64.length > 16,
+      isUnified: false,
+      refreshHash: '',
+      credHash: hashShort(b64),
+    };
   }
+}
+
+function getCredentialUserScopePaths(homeDir = os.homedir(), appDataDir = process.env.APPDATA || '') {
+  const candidates = [];
+  if (appDataDir) {
+    candidates.push(
+      path.join(appDataDir, 'Antigravity', 'credential-user-scope'),
+      path.join(appDataDir, 'Google Antigravity', 'credential-user-scope'),
+    );
+  }
+  candidates.push(path.join(homeDir, '.gemini', 'antigravity', 'credential-user-scope'));
+  return Array.from(new Set(candidates));
+}
+
+export function clearCredentialUserScope(appDataDir = process.env.APPDATA || '', homeDir = os.homedir()) {
+  let removed = 0;
+  for (const p of getCredentialUserScopePaths(homeDir, appDataDir)) {
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+        removed += 1;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  return removed;
 }
 
 function readCredentialUserScope(homeDir = os.homedir(), appDataDir = process.env.APPDATA || '') {
@@ -174,7 +279,7 @@ function getAppStorageCandidates(appDataDir = process.env.APPDATA || '') {
   ];
 }
 
-function readAppStorageEmail(appDataDir = process.env.APPDATA || '') {
+function readAppStorageOnboarding(appDataDir = process.env.APPDATA || '') {
   for (const p of getAppStorageCandidates(appDataDir)) {
     try {
       if (!fs.existsSync(p)) continue;
@@ -187,19 +292,30 @@ function readAppStorageEmail(appDataDir = process.env.APPDATA || '') {
         obj?.lastLoginUsername ||
         obj?.email ||
         '';
-      if (typeof direct === 'string' && direct.includes('@')) return direct.trim();
+      const rawTos = obj?.['agy.onboarding.lastLoginIsGcpTos'] ?? obj?.['jetski.onboarding.lastLoginIsGcpTos'];
+      const isGcpTos =
+        rawTos === true || rawTos === 'true' ? true : rawTos === false || rawTos === 'false' ? false : null;
+      return {
+        path: p,
+        email: typeof direct === 'string' && direct.includes('@') ? direct.trim() : '',
+        isGcpTos,
+      };
     } catch {
       // ignore malformed file
     }
   }
-  return '';
+  return { path: '', email: '', isGcpTos: null };
+}
+
+function readAppStorageEmail(appDataDir = process.env.APPDATA || '') {
+  return readAppStorageOnboarding(appDataDir).email;
 }
 
 /**
- * Non-destructively update ONLY the lastLoginUsername field(s) inside app_storage.json,
- * preserving all conversation layouts, themes, projects, and aux-pane state.
+ * Non-destructively update ONLY the lastLoginUsername (+ optional isGcpTos) field(s)
+ * inside app_storage.json, preserving all conversation layouts, themes, projects, and aux-pane state.
  */
-export function syncAppStorageLastLoginEmail(appDataDir, email) {
+export function syncAppStorageLastLoginEmail(appDataDir, email, { isGcpTos = null } = {}) {
   if (!appDataDir || !email || !email.includes('@')) return false;
   let updated = false;
   for (const p of getAppStorageCandidates(appDataDir)) {
@@ -213,6 +329,15 @@ export function syncAppStorageLastLoginEmail(appDataDir, email) {
         if (Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== email) {
           obj[key] = email;
           changed = true;
+        }
+      }
+      if (typeof isGcpTos === 'boolean') {
+        const tosStr = String(isGcpTos);
+        for (const key of ['agy.onboarding.lastLoginIsGcpTos', 'jetski.onboarding.lastLoginIsGcpTos']) {
+          if (Object.prototype.hasOwnProperty.call(obj, key) && String(obj[key]) !== tosStr) {
+            obj[key] = tosStr;
+            changed = true;
+          }
         }
       }
       if (changed) {
@@ -418,7 +543,7 @@ public static class AgyWinCred {
         var cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
         if (cred.Type != 1 || string.IsNullOrEmpty(cred.TargetName)) continue;
         string lower = cred.TargetName.ToLowerInvariant();
-        if (!lower.Contains("antigravity") && !lower.Contains("jetski") && !lower.Contains("gemini:")) continue;
+        if (!(lower == "gemini:antigravity" || lower.StartsWith("gemini:antigravity-") || lower == "gemini:antigravity-unified" || lower.StartsWith("gemini:antigravity-unified-"))) continue;
         if (cred.CredentialBlobSize == 0 || cred.CredentialBlob == IntPtr.Zero) continue;
         byte[] bytes = new byte[cred.CredentialBlobSize];
         Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
@@ -652,6 +777,237 @@ try {
   }
 }
 
+function resolveAntigravityExeWindows() {
+  const candidates = [];
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe'),
+      path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity', 'Antigravity.exe'),
+      path.join(process.env.LOCALAPPDATA, 'Programs', 'Google Antigravity', 'Antigravity.exe'),
+      path.join(process.env.LOCALAPPDATA, 'Antigravity', 'Antigravity.exe'),
+    );
+  }
+  const home = os.homedir();
+  candidates.push(path.join(home, 'AppData', 'Local', 'Programs', 'antigravity', 'Antigravity.exe'));
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
+async function detectAntigravityExeAndCdpArgWindows() {
+  let exe = '';
+  let cdpArg = '--remote-debugging-port=9222';
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Select-Object -First 1 ExecutablePath, CommandLine | ConvertTo-Json -Compress",
+        ],
+        { timeout: 3_500, windowsHide: true },
+      );
+      const parsed = JSON.parse((stdout || '{}').trim() || '{}');
+      if (parsed?.ExecutablePath && fs.existsSync(parsed.ExecutablePath)) {
+        exe = parsed.ExecutablePath;
+      }
+      const m = String(parsed?.CommandLine || '').match(/--remote-debugging-port=(\d{1,5})/);
+      if (m) cdpArg = `--remote-debugging-port=${m[1]}`;
+    } catch {
+      // fallback to standard path search
+    }
+  }
+  if (!exe) exe = resolveAntigravityExeWindows();
+  return { exe, cdpArg };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sweepStaleRelaunchJobFiles(dataDir) {
+  if (!dataDir || !fs.existsSync(dataDir)) return;
+  try {
+    const now = Date.now();
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!/^relaunch-job-[a-f0-9-]+\.json$/i.test(name)) continue;
+      const fp = path.join(dataDir, name);
+      try {
+        const st = fs.statSync(fp);
+        if (now - st.mtimeMs > 120_000) fs.unlinkSync(fp);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function buildCleanWorkerSpawnEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === 'ELECTRON_RUN_AS_NODE' ||
+      upper === 'NODE_OPTIONS' ||
+      upper === 'ANTIGRAVITY_LS_ADDRESS' ||
+      upper === 'ANTIGRAVITY_CSRF_TOKEN' ||
+      upper === 'ANTIGRAVITY_LS_CSRF_TOKEN' ||
+      upper.startsWith('ANTIGRAVITY_SIDECAR_')
+    ) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
+async function waitForWorkerAck(ackPath, nonce, timeoutMs = 6_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (fs.existsSync(ackPath)) {
+        const ack = JSON.parse(fs.readFileSync(ackPath, 'utf8'));
+        if (ack && ack.nonce === nonce) {
+          if (ack.state === 'failed') {
+            throw new Error(`安全重启失败：${ack.reason || 'unknown'}`);
+          }
+          return ack;
+        }
+      }
+    } catch (err) {
+      if (String(err?.message || '').startsWith('安全重启失败')) throw err;
+    }
+    await sleepMs(120);
+  }
+  return null;
+}
+
+async function spawnOutsideJobViaWmi(nodeExe, workerPath, jobPath) {
+  const cmdLine = `"${nodeExe}" "${workerPath}" "${jobPath}"`;
+  const psScript = `
+$cmd = $env:AGY_WMI_CMD
+$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }
+if (-not $res -or $res.ReturnValue -ne 0) { exit 1 }
+Write-Output $res.ProcessId
+`;
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psScript],
+    {
+      timeout: 5_000,
+      windowsHide: true,
+      env: { ...buildCleanWorkerSpawnEnv(process.env), AGY_WMI_CMD: cmdLine },
+    },
+  );
+  return Number((stdout || '').trim()) || null;
+}
+
+async function spawnDeferredRelaunchWorker(jobPayload, dataDir) {
+  const workerPath = path.join(__dirname, 'relaunch-worker.mjs');
+  const cmdPath = path.join(__dirname, 'relaunch-antigravity.cmd');
+  if (!fs.existsSync(workerPath)) {
+    throw new Error('缺少独立重启脚本 relaunch-worker.mjs');
+  }
+
+  sweepStaleRelaunchJobFiles(dataDir);
+
+  const nonce = crypto.randomUUID();
+  const standardDataDir = path.join(
+    os.homedir(),
+    '.gemini',
+    'antigravity',
+    'sidecar_data',
+    'agy-gauge',
+    'monitor',
+    'data',
+  );
+  const isStandardDir =
+    process.platform === 'win32' &&
+    path.resolve(dataDir).toLowerCase() === path.resolve(standardDataDir).toLowerCase();
+
+  // Use fixed relaunch-job.json so explorer.exe can invoke relaunch-antigravity.cmd without extra args
+  // and spawn the worker completely OUTSIDE Antigravity's Windows Job Object.
+  const jobPath = isStandardDir
+    ? path.join(dataDir, 'relaunch-job.json')
+    : path.join(dataDir, `relaunch-job-${nonce}.json`);
+  const ackPath = path.join(dataDir, 'relaunch-ack.json');
+  const logPath = path.join(dataDir, 'relaunch-worker.log');
+  const fullJob = {
+    format: 1,
+    nonce,
+    requestedAt: Date.now(),
+    ackPath,
+    logPath,
+    ...jobPayload,
+  };
+
+  writeAtomic(jobPath, JSON.stringify(fullJob, null, 2) + '\n');
+
+  const cleanupOwnJob = () => {
+    try {
+      if (fs.existsSync(jobPath)) {
+        const cur = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
+        if (cur?.nonce === nonce) fs.unlinkSync(jobPath);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // Strategy 1 (preferred on Windows): explorer.exe -> relaunch-antigravity.cmd (escapes Job Object cleanly)
+  if (process.platform === 'win32' && isStandardDir && fs.existsSync(cmdPath)) {
+    try {
+      const explorerExe =
+        process.env.SystemRoot && fs.existsSync(path.join(process.env.SystemRoot, 'explorer.exe'))
+          ? path.join(process.env.SystemRoot, 'explorer.exe')
+          : 'explorer.exe';
+      const child = spawn(explorerExe, [cmdPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: buildCleanWorkerSpawnEnv(process.env),
+      });
+      child.unref();
+      const ack = await waitForWorkerAck(ackPath, nonce, 6_000);
+      if (ack) {
+        return { restarted: true, deferred: true, launchMethod: 'explorer-cmd', reason: 'deferred-worker-ready', nonce };
+      }
+    } catch (err) {
+      if (String(err?.message || '').startsWith('安全重启失败')) {
+        cleanupOwnJob();
+        throw err;
+      }
+    }
+  }
+
+  // Strategy 2 (Windows fallback): WMI Win32_Process.Create (spawns under wmiprvse.exe, also outside Job Object)
+  if (process.platform === 'win32') {
+    try {
+      await spawnOutsideJobViaWmi(process.execPath, workerPath, jobPath);
+      const ack = await waitForWorkerAck(ackPath, nonce, 5_000);
+      if (ack) {
+        return { restarted: true, deferred: true, launchMethod: 'wmi-create', reason: 'deferred-worker-ready', nonce };
+      }
+    } catch (err) {
+      if (String(err?.message || '').startsWith('安全重启失败')) {
+        cleanupOwnJob();
+        throw err;
+      }
+    }
+  }
+
+  cleanupOwnJob();
+  throw new Error('无法脱离宿主进程树启动安全重启进程，未修改系统凭据；请关闭“自动重启”后手动退出再重启 Antigravity');
+}
+
 function inferOAuthSlotFromCreds({ winCreds = {}, unifiedSessionActive = false } = {}) {
   const keys = Object.keys(winCreds);
   const hasUnifiedKey = keys.some((k) => k.toLowerCase().startsWith(WIN_CRED_UNIFIED_TARGET));
@@ -676,6 +1032,7 @@ export class AccountManager {
     appDataDir = process.env.APPDATA || '',
     credBridge = null,
     relaunchFn = null,
+    useDeferredWorker = null,
   } = {}) {
     this.dataDir = dataDir;
     this.homeDir = homeDir;
@@ -690,9 +1047,16 @@ export class AccountManager {
       remove: deleteWindowsCredential,
     };
     this.relaunchFn = relaunchFn || restartAntigravityDesktopWindows;
+    this.useDeferredWorker =
+      typeof useDeferredWorker === 'boolean'
+        ? useDeferredWorker
+        : process.platform === 'win32' && !credBridge && !relaunchFn;
     this.vault = this.loadVault();
+    sweepStaleRelaunchJobFiles(this.dataDir);
     this.sessionCache = { ts: 0, value: null };
     this.inFlightSwitch = false;
+    this.autoCaptureAttempted = false;
+    this.lastSwitchNotice = null;
   }
 
   getOrCreateKey() {
@@ -736,16 +1100,18 @@ export class AccountManager {
   loadVault() {
     try {
       if (!fs.existsSync(this.vaultPath)) {
-        return { activeAccountId: null, accounts: [] };
+        return { activeAccountId: null, pendingSwitch: null, pendingAdd: null, accounts: [] };
       }
       const raw = fs.readFileSync(this.vaultPath, 'utf8').replace(/^\uFEFF/, '');
       const parsed = JSON.parse(raw);
       return {
         activeAccountId: parsed.activeAccountId || null,
+        pendingSwitch: parsed.pendingSwitch && typeof parsed.pendingSwitch === 'object' ? parsed.pendingSwitch : null,
+        pendingAdd: parsed.pendingAdd && typeof parsed.pendingAdd === 'object' ? parsed.pendingAdd : null,
         accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
       };
     } catch {
-      return { activeAccountId: null, accounts: [] };
+      return { activeAccountId: null, pendingSwitch: null, pendingAdd: null, accounts: [] };
     }
   }
 
@@ -754,9 +1120,30 @@ export class AccountManager {
   }
 
   listPublicAccounts(currentSession = null) {
+    const now = Date.now();
+    const pendingSwitch =
+      this.vault.pendingSwitch && now - Number(this.vault.pendingSwitch.atMs || 0) < PENDING_SWITCH_TTL_MS
+        ? {
+            targetId: this.vault.pendingSwitch.targetId,
+            targetEmail: this.vault.pendingSwitch.targetEmail,
+            atMs: this.vault.pendingSwitch.atMs,
+          }
+        : null;
+    const pendingAdd =
+      this.vault.pendingAdd && now - Number(this.vault.pendingAdd.atMs || 0) < PENDING_ADD_TTL_MS
+        ? {
+            label: this.vault.pendingAdd.label || '',
+            prevEmail: this.vault.pendingAdd.prevEmail || '',
+            atMs: this.vault.pendingAdd.atMs,
+          }
+        : null;
+
     return {
       activeAccountId: this.vault.activeAccountId,
       currentSession,
+      pendingSwitch,
+      pendingAdd,
+      switchNotice: this.lastSwitchNotice,
       accounts: this.vault.accounts.map((a) => ({
         id: a.id,
         label: a.label,
@@ -775,8 +1162,9 @@ export class AccountManager {
   async readCurrentCredentials() {
     const scope = readCredentialUserScope(this.homeDir, this.appDataDir);
     const unifiedActive = isUnifiedSessionActive(this.homeDir, scope);
+    const onboarding = readAppStorageOnboarding(this.appDataDir);
     const files = {};
-    let detectedEmail = readAppStorageEmail(this.appDataDir);
+    let detectedEmail = onboarding.email;
 
     for (const filePath of defaultTokenFilePaths(this.homeDir)) {
       try {
@@ -809,8 +1197,14 @@ export class AccountManager {
       }
     }
 
-    const winCreds =
+    const rawEnumCreds =
       typeof this.credBridge.enumAll === 'function' ? { ...(await this.credBridge.enumAll()) } : {};
+    const winCreds = {};
+    for (const [targetName, item] of Object.entries(rawEnumCreds)) {
+      if (isAntigravityAuthTarget(targetName) && item && item.b64) {
+        winCreds[targetName] = item;
+      }
+    }
 
     const explicitTargets = [
       { target: WIN_CRED_CLASSIC_TARGET, user: WIN_CRED_CLASSIC_USER },
@@ -835,10 +1229,19 @@ export class AccountManager {
     }
 
     let hasUsableWinToken = false;
+    let credEmail = '';
+    let refreshHash = '';
+    let credHash = '';
+    const primaryTarget = unifiedActive ? WIN_CRED_UNIFIED_TARGET : WIN_CRED_CLASSIC_TARGET;
+
     for (const [targetName, item] of Object.entries(winCreds)) {
       const meta = parseCredentialBlobMeta(item?.b64);
       if (meta.hasUsableToken) hasUsableWinToken = true;
-      if (meta.email && (!detectedEmail || targetName === (unifiedActive ? WIN_CRED_UNIFIED_TARGET : WIN_CRED_CLASSIC_TARGET))) {
+      const isPrimary = targetName.toLowerCase() === primaryTarget;
+      if (meta.email && (!credEmail || isPrimary)) credEmail = meta.email;
+      if (meta.refreshHash && (!refreshHash || isPrimary)) refreshHash = meta.refreshHash;
+      if (meta.credHash && (!credHash || isPrimary)) credHash = meta.credHash;
+      if (meta.email && (!detectedEmail || isPrimary)) {
         detectedEmail = meta.email;
       }
       if (!detectedEmail && item?.userName && item.userName.includes('@')) {
@@ -860,19 +1263,129 @@ export class AccountManager {
       winCreds,
       winCredB64: primaryWinCred,
       hasUsableWinToken,
+      credEmail,
+      refreshHash,
+      credHash,
       oauthSlot,
       unifiedSessionActive: unifiedActive,
       credentialUserScope: scope || null,
-      appStorageEmail: readAppStorageEmail(this.appDataDir),
+      appStoragePath: onboarding.path || '',
+      appStorageEmail: onboarding.email,
+      isGcpTos: onboarding.isGcpTos,
       detectedEmail,
     };
   }
 
   /**
+   * Reconcile pendingSwitch / pendingAdd state and optionally auto-capture
+   * the first account (or newly signed-in 2nd account) when live email is confirmed.
+   */
+  async reconcileLiveSession({ email = '', planName = '', quotaSummary = null, lsAddress = '' } = {}) {
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) return { status: 'no-email' };
+
+    const now = Date.now();
+    const pending = this.vault.pendingSwitch;
+    if (pending) {
+      const expired = now - Number(pending.atMs || 0) >= PENDING_SWITCH_TTL_MS;
+      const matchedTarget =
+        pending.targetEmail && cleanEmail.toLowerCase() === pending.targetEmail.toLowerCase();
+      const prevLs = String(pending.fromLsAddress || '').trim();
+      const curLs = String(lsAddress || '').trim();
+      const newSession = Boolean(prevLs && curLs && prevLs !== curLs);
+
+      let ackApplied = false;
+      let ackFailed = false;
+      if (pending.switchId) {
+        try {
+          const ackPath = path.join(this.dataDir, 'relaunch-ack.json');
+          if (fs.existsSync(ackPath)) {
+            const ack = JSON.parse(fs.readFileSync(ackPath, 'utf8'));
+            ackApplied = ack?.appliedSwitchId === pending.switchId;
+            ackFailed = ack?.failedSwitchId === pending.switchId;
+          }
+        } catch {
+          // ignore unreadable ack
+        }
+      }
+
+      if (ackFailed) {
+        this.vault.pendingSwitch = null;
+        this.lastSwitchNotice = `切号重启未能写入凭据，当前仍登录 ${cleanEmail}`;
+        this.syncActiveFromLiveEmail(cleanEmail, { ignorePendingLock: true });
+        this.saveVault();
+        return { status: 'switch-failed' };
+      }
+
+      if (matchedTarget) {
+        this.vault.pendingSwitch = null;
+        this.lastSwitchNotice = null;
+        this.syncActiveFromLiveEmail(cleanEmail, { ignorePendingLock: true });
+        this.saveVault();
+      } else if (newSession || ackApplied || expired) {
+        this.vault.pendingSwitch = null;
+        if (!expired) {
+          this.lastSwitchNotice = `切号未生效：目标为 ${pending.targetEmail}，当前登录仍为 ${cleanEmail}（请重试或重新保存目标账号凭据）`;
+        }
+        this.syncActiveFromLiveEmail(cleanEmail, { ignorePendingLock: true });
+        this.saveVault();
+        return { status: 'switch-mismatch' };
+      } else {
+        // Still inside the old Antigravity process right before restart; ignore stale polls
+        return { status: 'pending-switch-ignored', skipped: true };
+      }
+    }
+
+    // Auto-capture newly signed-in 2nd account after prepareAddAccount
+    const pendingAdd = this.vault.pendingAdd;
+    if (pendingAdd) {
+      if (now - Number(pendingAdd.atMs || 0) >= PENDING_ADD_TTL_MS) {
+        this.vault.pendingAdd = null;
+        this.saveVault();
+      } else if (!pendingAdd.prevEmail || cleanEmail.toLowerCase() !== pendingAdd.prevEmail.toLowerCase()) {
+        try {
+          await this.captureActive({
+            label: pendingAdd.label || '',
+            email: cleanEmail,
+            planName,
+            quotaSummary,
+          });
+          this.vault.pendingAdd = null;
+          this.lastSwitchNotice = `已自动保存新账号：${cleanEmail}`;
+          this.saveVault();
+          return { status: 'auto-captured-new' };
+        } catch {
+          // retry on next poll if WinCred isn't flushed yet
+        }
+      }
+    }
+
+    // Auto-capture primary account on first run if vault is empty
+    if (this.vault.accounts.length === 0 && !this.autoCaptureAttempted) {
+      this.autoCaptureAttempted = true;
+      try {
+        await this.captureActive({ email: cleanEmail, planName, quotaSummary });
+        return { status: 'auto-captured-initial' };
+      } catch {
+        // non-fatal; user can still click save manually
+      }
+    }
+
+    this.syncActiveFromLiveEmail(cleanEmail);
+    return { status: 'synced' };
+  }
+
+  /**
    * Keep activeAccountId in sync with the live signed-in email reported by Language Server.
    */
-  syncActiveFromLiveEmail(email) {
+  syncActiveFromLiveEmail(email, { ignorePendingLock = false } = {}) {
     if (!email || !this.vault.accounts.length) return;
+    if (!ignorePendingLock && this.vault.pendingSwitch) {
+      const expired = Date.now() - Number(this.vault.pendingSwitch.atMs || 0) >= PENDING_SWITCH_TTL_MS;
+      if (!expired && email.toLowerCase() !== String(this.vault.pendingSwitch.targetEmail || '').toLowerCase()) {
+        return;
+      }
+    }
     const match = this.vault.accounts.find(
       (a) => a.email && a.email.toLowerCase() === email.toLowerCase(),
     );
@@ -888,11 +1401,17 @@ export class AccountManager {
   async inspectCurrentSession({ detectedEmail = '', detectedPlan = '', quotaSummary = null, bypassCache = false } = {}) {
     const now = Date.now();
     if (!bypassCache && this.sessionCache.value && now - this.sessionCache.ts < 12_000) {
+      const resolved = detectedEmail || this.sessionCache.value.email;
+      const isSaved = Boolean(
+        resolved &&
+          this.vault.accounts.some((a) => a.email && a.email.toLowerCase() === resolved.toLowerCase()),
+      );
       return {
         ...this.sessionCache.value,
-        email: detectedEmail || this.sessionCache.value.email,
+        email: resolved,
         planName: detectedPlan || this.sessionCache.value.planName,
         lastQuota: quotaSummary || this.sessionCache.value.lastQuota,
+        isSaved,
       };
     }
 
@@ -944,6 +1463,13 @@ export class AccountManager {
     }
 
     const cleanEmail = String(email || creds.detectedEmail || '').trim();
+    // Guard against saving mismatched WinCred under another account's email
+    if (cleanEmail && creds.credEmail && cleanEmail.toLowerCase() !== creds.credEmail.toLowerCase()) {
+      throw new Error(
+        `凭据串号保护：系统凭据属于 ${creds.credEmail}，与当前界面账号 ${cleanEmail} 不一致，请先重启客户端后再保存`,
+      );
+    }
+
     const id = cleanEmail
       ? `acc_${crypto.createHash('sha1').update(cleanEmail.toLowerCase()).digest('hex').slice(0, 10)}`
       : `acc_${crypto.randomBytes(5).toString('hex')}`;
@@ -959,6 +1485,7 @@ export class AccountManager {
       winCredB64: creds.winCredB64,
       oauthSlot: creds.oauthSlot,
       unifiedSessionActive: creds.unifiedSessionActive,
+      isGcpTos: creds.isGcpTos,
     });
     const nowIso = new Date().toISOString();
 
@@ -972,6 +1499,9 @@ export class AccountManager {
       email: cleanEmail || `account-${this.vault.accounts.length + 1}`,
       planName: planName || 'Google AI Plan',
       oauthSlot: creds.oauthSlot,
+      credHash: creds.credHash || '',
+      refreshHash: creds.refreshHash || '',
+      isGcpTos: creds.isGcpTos,
       lastQuota: quotaSummary,
       hasWinCred: winCredKeys.length > 0 || Boolean(creds.winCredB64),
       hasStateDb: dbKeys.length > 0,
@@ -997,9 +1527,17 @@ export class AccountManager {
 
   syncActiveQuotaSnapshot(email, quotaSummary, planName) {
     if (!this.vault.accounts.length) return;
-    let target = this.vault.accounts.find((a) => a.id === this.vault.activeAccountId);
-    if (!target && email) {
-      target = this.vault.accounts.find((a) => a.email.toLowerCase() === email.toLowerCase());
+    if (this.vault.pendingSwitch) {
+      const expired = Date.now() - Number(this.vault.pendingSwitch.atMs || 0) >= PENDING_SWITCH_TTL_MS;
+      if (!expired && email && email.toLowerCase() !== String(this.vault.pendingSwitch.targetEmail || '').toLowerCase()) {
+        return;
+      }
+    }
+    let target = email
+      ? this.vault.accounts.find((a) => a.email && a.email.toLowerCase() === email.toLowerCase())
+      : null;
+    if (!target) {
+      target = this.vault.accounts.find((a) => a.id === this.vault.activeAccountId);
     }
     if (!target) return;
     target.lastQuota = quotaSummary;
@@ -1008,7 +1546,7 @@ export class AccountManager {
     this.saveVault();
   }
 
-  async applyCredentialPayload(targetCreds, targetEmail) {
+  buildSwitchArtifacts(targetCreds, targetEmail) {
     const scope = readCredentialUserScope(this.homeDir, this.appDataDir);
     const targetSlot =
       targetCreds.oauthSlot ||
@@ -1017,57 +1555,86 @@ export class AccountManager {
         unifiedSessionActive: Boolean(targetCreds.unifiedSessionActive),
       });
 
-    // 1. Write Windows Credential Manager slot(s) and delete opposing slot(s) to prevent conflicts
-    let wroteWinCred = false;
-    const winCredEntries =
+    const rawEntries =
       targetCreds.winCreds && typeof targetCreds.winCreds === 'object'
-        ? Object.entries(targetCreds.winCreds).filter(([, v]) => v && v.b64)
+        ? Object.entries(targetCreds.winCreds).filter(([name, v]) => isAntigravityAuthTarget(name) && v && v.b64)
         : [];
 
-    if (winCredEntries.length > 0) {
-      for (const [targetName, item] of winCredEntries) {
-        const defaultUser = targetName.startsWith(WIN_CRED_UNIFIED_TARGET)
+    const winCredEntries = [];
+    if (rawEntries.length > 0) {
+      for (const [targetName, item] of rawEntries) {
+        const defaultUser = targetName.toLowerCase().startsWith(WIN_CRED_UNIFIED_TARGET)
           ? WIN_CRED_UNIFIED_USER
           : WIN_CRED_CLASSIC_USER;
-        const ok = await this.credBridge.write(item.b64, item.userName || defaultUser, targetName);
-        if (!ok) {
-          throw new Error(`写入系统凭据 ${targetName} 失败`);
-        }
-        wroteWinCred = true;
-      }
-      if (typeof this.credBridge.remove === 'function') {
-        const opposingBase = targetSlot === 'unified' ? WIN_CRED_CLASSIC_TARGET : WIN_CRED_UNIFIED_TARGET;
-        const writtenNames = new Set(winCredEntries.map(([name]) => name.toLowerCase()));
-        const toDelete = [opposingBase];
-        if (scope) toDelete.push(`${opposingBase}-${scope}`);
-        for (const delName of toDelete) {
-          if (!writtenNames.has(delName.toLowerCase())) {
-            await this.credBridge.remove(delName);
-          }
-        }
+        winCredEntries.push({
+          target: targetName,
+          userName: item.userName || defaultUser,
+          b64: item.b64,
+        });
       }
     } else if (targetCreds.winCredB64) {
-      const targetName = targetSlot === 'unified' ? WIN_CRED_UNIFIED_TARGET : WIN_CRED_CLASSIC_TARGET;
-      const defaultUser = targetSlot === 'unified' ? WIN_CRED_UNIFIED_USER : WIN_CRED_CLASSIC_USER;
-      const ok = await this.credBridge.write(targetCreds.winCredB64, defaultUser, targetName);
+      winCredEntries.push({
+        target: targetSlot === 'unified' ? WIN_CRED_UNIFIED_TARGET : WIN_CRED_CLASSIC_TARGET,
+        userName: targetSlot === 'unified' ? WIN_CRED_UNIFIED_USER : WIN_CRED_CLASSIC_USER,
+        b64: targetCreds.winCredB64,
+      });
+    }
+
+    const writtenNames = new Set(winCredEntries.map((e) => e.target.toLowerCase()));
+    const opposingBase = targetSlot === 'unified' ? WIN_CRED_CLASSIC_TARGET : WIN_CRED_UNIFIED_TARGET;
+    const deleteTargets = [opposingBase];
+    if (scope) deleteTargets.push(`${opposingBase}-${scope}`);
+    const filteredDeleteTargets = deleteTargets.filter((t) => !writtenNames.has(t.toLowerCase()));
+
+    const classicFile = path.join(this.homeDir, '.gemini', 'jetski-standalone-oauth-token');
+    const unifiedFile = `${classicFile}-unified`;
+    const opposingFile = targetSlot === 'unified' ? classicFile : unifiedFile;
+    const deleteFiles = !targetCreds.files?.[opposingFile] ? [opposingFile] : [];
+
+    return {
+      scope,
+      targetSlot,
+      winCredEntries,
+      deleteTargets: filteredDeleteTargets,
+      clearScopePaths: getCredentialUserScopePaths(this.homeDir, this.appDataDir),
+      unifiedFlagPaths: getUnifiedSessionFlagPaths(this.homeDir, scope),
+      deleteFiles,
+      appStoragePath: readAppStorageOnboarding(this.appDataDir).path || '',
+      targetEmail,
+      targetIsGcpTos: typeof targetCreds.isGcpTos === 'boolean' ? targetCreds.isGcpTos : null,
+    };
+  }
+
+  async applyCredentialPayload(targetCreds, targetEmail) {
+    const plan = this.buildSwitchArtifacts(targetCreds, targetEmail);
+
+    // 1. Write whitelisted Windows Credential Manager slot(s) and remove opposing slot(s)
+    let wroteWinCred = false;
+    for (const entry of plan.winCredEntries) {
+      const ok = await this.credBridge.write(entry.b64, entry.userName, entry.target);
       if (!ok) {
-        throw new Error(`写入系统凭据 ${targetName} 失败`);
+        throw new Error(`写入系统凭据 ${entry.target} 失败`);
       }
       wroteWinCred = true;
-      if (typeof this.credBridge.remove === 'function') {
-        const opposingBase = targetSlot === 'unified' ? WIN_CRED_CLASSIC_TARGET : WIN_CRED_UNIFIED_TARGET;
-        await this.credBridge.remove(opposingBase);
-        if (scope) await this.credBridge.remove(`${opposingBase}-${scope}`);
+    }
+    if (wroteWinCred && typeof this.credBridge.remove === 'function') {
+      for (const delName of plan.deleteTargets) {
+        await this.credBridge.remove(delName);
       }
     }
 
-    // 2. Sync unified session flag files so Antigravity picks the matching keyring slot
-    syncUnifiedSessionFlags(this.homeDir, scope, targetSlot === 'unified');
+    // 2. Clear credential-user-scope so Antigravity re-binds cleanly to the switched account
+    clearCredentialUserScope(this.appDataDir, this.homeDir);
 
-    // 3. Non-destructively patch ONLY lastLoginUsername inside app_storage.json
-    const syncedAppStorage = syncAppStorageLastLoginEmail(this.appDataDir, targetEmail);
+    // 3. Sync unified session flag files so Antigravity picks the matching keyring slot
+    syncUnifiedSessionFlags(this.homeDir, plan.scope, plan.targetSlot === 'unified');
 
-    // 4. Restore token files (skipping legacy whole app_storage.json snapshots)
+    // 4. Non-destructively patch ONLY lastLoginUsername (+ isGcpTos) inside app_storage.json
+    const syncedAppStorage = syncAppStorageLastLoginEmail(this.appDataDir, targetEmail, {
+      isGcpTos: plan.targetIsGcpTos,
+    });
+
+    // 5. Restore token files (skipping legacy whole app_storage.json snapshots)
     let writtenFiles = 0;
     if (targetCreds.files && typeof targetCreds.files === 'object') {
       for (const [filePath, content] of Object.entries(targetCreds.files)) {
@@ -1078,22 +1645,19 @@ export class AccountManager {
       }
     }
 
-    // Clean opposing standalone jetski file if present
-    const classicFile = path.join(this.homeDir, '.gemini', 'jetski-standalone-oauth-token');
-    const unifiedFile = `${classicFile}-unified`;
-    const opposingFile = targetSlot === 'unified' ? classicFile : unifiedFile;
-    if (!targetCreds.files?.[opposingFile] && fs.existsSync(opposingFile)) {
-      try {
-        fs.unlinkSync(opposingFile);
-      } catch {
-        // non-fatal
+    for (const fp of plan.deleteFiles) {
+      if (fs.existsSync(fp)) {
+        try {
+          fs.unlinkSync(fp);
+        } catch {
+          // non-fatal
+        }
       }
     }
 
-    // Sync ~/.gemini/google_accounts.json if .gemini exists
     syncGoogleAccountsFile(this.homeDir, targetEmail);
 
-    // 5. Restore IDE / Desktop state.vscdb auth entries if present
+    // 6. Restore IDE / Desktop state.vscdb auth entries if present
     let writtenStateDbs = 0;
     if (targetCreds.stateDbs && typeof targetCreds.stateDbs === 'object') {
       for (const [dbPath, entries] of Object.entries(targetCreds.stateDbs)) {
@@ -1103,7 +1667,7 @@ export class AccountManager {
       }
     }
 
-    return { wroteWinCred, writtenFiles, writtenStateDbs, syncedAppStorage, targetSlot };
+    return { wroteWinCred, writtenFiles, writtenStateDbs, syncedAppStorage, targetSlot: plan.targetSlot };
   }
 
   async restoreSnapshot(snap) {
@@ -1116,7 +1680,62 @@ export class AccountManager {
     }
   }
 
-  async switchTo(targetId, { restartDesktop = false } = {}) {
+  backupCurrentBeforeMutation(preSnap, targetId = null) {
+    // Refresh current active account snapshot only if live credentials belong to that same account
+    if (this.vault.activeAccountId && this.vault.activeAccountId !== targetId) {
+      const currentAcc = this.vault.accounts.find((a) => a.id === this.vault.activeAccountId);
+      const liveEmail = preSnap.credEmail || preSnap.detectedEmail || '';
+      const sameEmail =
+        currentAcc &&
+        (!liveEmail || !currentAcc.email || liveEmail.toLowerCase() === currentAcc.email.toLowerCase());
+      const collidesWithOther =
+        Boolean(preSnap.refreshHash) &&
+        this.vault.accounts.some(
+          (o) => o.id !== currentAcc?.id && o.refreshHash && o.refreshHash === preSnap.refreshHash,
+        );
+      if (
+        sameEmail &&
+        !collidesWithOther &&
+        (Object.keys(preSnap.winCreds).length > 0 ||
+          Object.keys(preSnap.stateDbs).length > 0 ||
+          Object.keys(preSnap.files).length > 0)
+      ) {
+        currentAcc.encryptedPayload = this.encryptSecret({
+          files: preSnap.files,
+          stateDbs: preSnap.stateDbs,
+          winCreds: preSnap.winCreds,
+          winCredB64: preSnap.winCredB64,
+          oauthSlot: preSnap.oauthSlot,
+          unifiedSessionActive: preSnap.unifiedSessionActive,
+          isGcpTos: preSnap.isGcpTos,
+        });
+        currentAcc.oauthSlot = preSnap.oauthSlot;
+        if (preSnap.credHash) currentAcc.credHash = preSnap.credHash;
+        if (preSnap.refreshHash) currentAcc.refreshHash = preSnap.refreshHash;
+        if (typeof preSnap.isGcpTos === 'boolean') currentAcc.isGcpTos = preSnap.isGcpTos;
+        currentAcc.updatedAt = new Date().toISOString();
+      }
+    }
+
+    // Persist encrypted rollback backup before mutating credentials
+    try {
+      if (
+        Object.keys(preSnap.winCreds).length > 0 ||
+        Object.keys(preSnap.files).length > 0 ||
+        Object.keys(preSnap.stateDbs).length > 0
+      ) {
+        fs.mkdirSync(this.backupDir, { recursive: true });
+        writeAtomic(
+          path.join(this.backupDir, 'last_before_switch.json'),
+          JSON.stringify({ ts: new Date().toISOString(), encrypted: this.encryptSecret(preSnap) }, null, 2),
+        );
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async switchTo(targetId, { restartDesktop = false, lsAddress = '' } = {}) {
     if (this.inFlightSwitch) {
       throw new Error('正在执行切号，请稍候再试');
     }
@@ -1141,51 +1760,85 @@ export class AccountManager {
       }
 
       preSnap = await this.readCurrentCredentials();
+      this.backupCurrentBeforeMutation(preSnap, targetId);
 
-      // Refresh current active account snapshot only if live credentials belong to that same account
-      if (this.vault.activeAccountId && this.vault.activeAccountId !== targetId) {
-        const currentAcc = this.vault.accounts.find((a) => a.id === this.vault.activeAccountId);
-        const sameEmail =
-          currentAcc &&
-          (!preSnap.detectedEmail ||
-            !currentAcc.email ||
-            preSnap.detectedEmail.toLowerCase() === currentAcc.email.toLowerCase());
-        if (
-          sameEmail &&
-          (Object.keys(preSnap.winCreds).length > 0 ||
-            Object.keys(preSnap.stateDbs).length > 0 ||
-            Object.keys(preSnap.files).length > 0)
-        ) {
-          currentAcc.encryptedPayload = this.encryptSecret({
-            files: preSnap.files,
-            stateDbs: preSnap.stateDbs,
-            winCreds: preSnap.winCreds,
-            winCredB64: preSnap.winCredB64,
-            oauthSlot: preSnap.oauthSlot,
-            unifiedSessionActive: preSnap.unifiedSessionActive,
-          });
-          currentAcc.oauthSlot = preSnap.oauthSlot;
-          currentAcc.updatedAt = new Date().toISOString();
+      // Deferred post-exit switch on Windows when auto-restarting: closes Antigravity & LS FIRST,
+      // then writes WinCred + clears credential-user-scope + patches app_storage.json, then relaunches!
+      if (restartDesktop && this.useDeferredWorker) {
+        const { exe, cdpArg } = await detectAntigravityExeAndCdpArgWindows();
+        if (!exe) {
+          throw new Error('未找到 Antigravity.exe 安装路径，请关闭“自动重启”后手动重启生效');
         }
-      }
+        const plan = this.buildSwitchArtifacts(targetCreds, target.email);
+        const switchId = crypto.randomUUID();
+        const prevPending = this.vault.pendingSwitch;
+        this.vault.pendingSwitch = {
+          switchId,
+          targetId: target.id,
+          targetEmail: target.email,
+          atMs: Date.now(),
+          fromLsAddress: lsAddress || process.env.ANTIGRAVITY_LS_ADDRESS || '',
+        };
+        this.vault.pendingAdd = null;
+        this.lastSwitchNotice = null;
+        this.saveVault();
 
-      // Persist encrypted rollback backup before mutating credentials
-      try {
-        if (
-          Object.keys(preSnap.winCreds).length > 0 ||
-          Object.keys(preSnap.files).length > 0 ||
-          Object.keys(preSnap.stateDbs).length > 0
-        ) {
-          fs.mkdirSync(this.backupDir, { recursive: true });
-          writeAtomic(
-            path.join(this.backupDir, 'last_before_switch.json'),
-            JSON.stringify({ ts: new Date().toISOString(), encrypted: this.encryptSecret(preSnap) }, null, 2),
+        const devToolsPortFile = this.appDataDir
+          ? path.join(this.appDataDir, 'Antigravity', 'DevToolsActivePort')
+          : '';
+
+        let restartInfo;
+        try {
+          restartInfo = await spawnDeferredRelaunchWorker(
+            {
+              mode: 'switch',
+              switchId,
+              targetExe: exe,
+              launchArgs: [cdpArg],
+              targetEmail: target.email,
+              targetIsGcpTos: plan.targetIsGcpTos,
+              targetSlot: plan.targetSlot,
+              winCredEntries: plan.winCredEntries,
+              deleteTargets: plan.deleteTargets,
+              clearScopePaths: plan.clearScopePaths,
+              unifiedFlagPaths: plan.unifiedFlagPaths,
+              files: targetCreds.files || {},
+              deleteFiles: plan.deleteFiles,
+              stateDbs: targetCreds.stateDbs || {},
+              appStoragePath: plan.appStoragePath,
+              homeDir: this.homeDir,
+              devToolsPortFile,
+            },
+            this.dataDir,
           );
+        } catch (err) {
+          this.vault.pendingSwitch = prevPending;
+          this.saveVault();
+          throw err;
         }
-      } catch {
-        // non-fatal
+
+        this.vault.activeAccountId = target.id;
+        this.sessionCache.ts = 0;
+        this.saveVault();
+
+        return {
+          switchedTo: {
+            id: target.id,
+            label: target.label,
+            email: target.email,
+            oauthSlot: plan.targetSlot,
+          },
+          deferred: true,
+          wroteWinCred: plan.winCredEntries.length > 0,
+          writtenFiles: Object.keys(targetCreds.files || {}).length,
+          writtenStateDbs: Object.keys(targetCreds.stateDbs || {}).length,
+          syncedAppStorage: Boolean(plan.appStoragePath),
+          restartInfo,
+          ...this.listPublicAccounts(),
+        };
       }
 
+      // Immediate apply path (manual restart or unit tests with mock credBridge)
       let applyRes;
       try {
         applyRes = await this.applyCredentialPayload(targetCreds, target.email);
@@ -1197,6 +1850,9 @@ export class AccountManager {
       }
 
       this.vault.activeAccountId = target.id;
+      this.vault.pendingSwitch = null;
+      this.vault.pendingAdd = null;
+      this.lastSwitchNotice = null;
       this.sessionCache.ts = 0;
       this.saveVault();
 
@@ -1224,6 +1880,128 @@ export class AccountManager {
     }
   }
 
+  /**
+   * Safely back up the currently logged-in account, then clear active Antigravity OAuth
+   * credentials and relaunch to the login screen so the user can sign into a 2nd Pro account.
+   */
+  async prepareAddAccount({ label = '', email = '', planName = '', quotaSummary = null, restartDesktop = true } = {}) {
+    if (this.inFlightSwitch) {
+      throw new Error('正在执行账号操作，请稍候再试');
+    }
+    this.inFlightSwitch = true;
+    try {
+      // Step 1: Force-capture current account FIRST so it is 100% protected in vault
+      const preSnap = await this.readCurrentCredentials();
+      const hasLiveCreds =
+        Object.keys(preSnap.winCreds).length > 0 ||
+        Object.keys(preSnap.files).length > 0 ||
+        Object.keys(preSnap.stateDbs).length > 0;
+      let prevEmail = String(email || preSnap.detectedEmail || '').trim();
+      if (hasLiveCreds) {
+        await this.captureActive({
+          email: prevEmail,
+          planName,
+          quotaSummary,
+        });
+        const active = this.vault.accounts.find((a) => a.id === this.vault.activeAccountId);
+        if (active?.email) prevEmail = active.email;
+      }
+
+      const scope = readCredentialUserScope(this.homeDir, this.appDataDir);
+      const targetsToClear = [WIN_CRED_CLASSIC_TARGET, WIN_CRED_UNIFIED_TARGET];
+      if (scope) {
+        targetsToClear.push(`${WIN_CRED_CLASSIC_TARGET}-${scope}`, `${WIN_CRED_UNIFIED_TARGET}-${scope}`);
+      }
+      for (const k of Object.keys(preSnap.winCreds)) {
+        if (isAntigravityAuthTarget(k) && !targetsToClear.includes(k)) {
+          targetsToClear.push(k);
+        }
+      }
+      const classicFile = path.join(this.homeDir, '.gemini', 'jetski-standalone-oauth-token');
+      const deleteFiles = [classicFile, `${classicFile}-unified`];
+      const clearScopePaths = getCredentialUserScopePaths(this.homeDir, this.appDataDir);
+      const unifiedFlagPaths = getUnifiedSessionFlagPaths(this.homeDir, scope);
+
+      this.vault.pendingAdd = {
+        label: String(label || '').trim().slice(0, 32),
+        prevEmail,
+        atMs: Date.now(),
+      };
+      this.vault.pendingSwitch = null;
+      this.lastSwitchNotice = null;
+      this.saveVault();
+
+      if (restartDesktop && this.useDeferredWorker) {
+        const { exe, cdpArg } = await detectAntigravityExeAndCdpArgWindows();
+        if (!exe) {
+          throw new Error('未找到 Antigravity.exe 安装路径，请先手动退出当前账号并登录第 2 个账号');
+        }
+        const devToolsPortFile = this.appDataDir
+          ? path.join(this.appDataDir, 'Antigravity', 'DevToolsActivePort')
+          : '';
+        const restartInfo = await spawnDeferredRelaunchWorker(
+          {
+            mode: 'logout-for-add',
+            targetExe: exe,
+            launchArgs: [cdpArg],
+            deleteTargets: targetsToClear,
+            clearScopePaths,
+            unifiedFlagPaths,
+            deleteFiles,
+            devToolsPortFile,
+          },
+          this.dataDir,
+        );
+        return {
+          ok: true,
+          backedUpEmail: prevEmail,
+          restartInfo,
+          ...this.listPublicAccounts(),
+        };
+      }
+
+      // Immediate logout-for-add (manual restart or mock tests)
+      if (typeof this.credBridge.remove === 'function') {
+        for (const t of targetsToClear) {
+          await this.credBridge.remove(t);
+        }
+      }
+      clearCredentialUserScope(this.appDataDir, this.homeDir);
+      syncUnifiedSessionFlags(this.homeDir, scope, false);
+      for (const fp of deleteFiles) {
+        try {
+          if (fs.existsSync(fp)) fs.unlinkSync(fp);
+        } catch {
+          // non-fatal
+        }
+      }
+      let restartInfo = { restarted: false, reason: 'not-requested' };
+      if (restartDesktop) {
+        restartInfo = await this.relaunchFn();
+      }
+      this.sessionCache.ts = 0;
+      return {
+        ok: true,
+        backedUpEmail: prevEmail,
+        restartInfo,
+        ...this.listPublicAccounts(),
+      };
+    } finally {
+      this.inFlightSwitch = false;
+    }
+  }
+
+  renameAccount(targetId, nextLabel) {
+    const clean = String(nextLabel || '').trim().slice(0, 32);
+    if (!clean) throw new Error('账号简称不能为空');
+    const target = this.vault.accounts.find((a) => a.id === targetId);
+    if (!target) throw new Error(`未找到账号：${targetId}`);
+    target.label = clean;
+    target.updatedAt = new Date().toISOString();
+    this.saveVault();
+    return this.listPublicAccounts();
+  }
+
   deleteAccount(targetId) {
     const before = this.vault.accounts.length;
     this.vault.accounts = this.vault.accounts.filter((a) => a.id !== targetId);
@@ -1239,16 +2017,61 @@ export class AccountManager {
 }
 
 export function buildMockAccounts(activeId = 'mock_acc_1') {
+  const now = Date.now();
+  const q1 = {
+    fiveHourPercent: 64,
+    weeklyPercent: 78,
+    groups: [
+      {
+        group: 'Gemini Models',
+        family: 'gemini',
+        fiveHourPercent: 64,
+        fiveHourResetTime: new Date(now + 2 * 3600 * 1000).toISOString(),
+        weeklyPercent: 78,
+        weeklyResetTime: new Date(now + 54 * 3600 * 1000).toISOString(),
+      },
+      {
+        group: 'Claude and GPT models',
+        family: 'third_party',
+        fiveHourPercent: 24,
+        fiveHourResetTime: new Date(now + 54 * 60 * 1000).toISOString(),
+        weeklyPercent: 52,
+        weeklyResetTime: new Date(now + 86 * 3600 * 1000).toISOString(),
+      },
+    ],
+  };
+  const q2 = {
+    fiveHourPercent: 98,
+    weeklyPercent: 95,
+    groups: [
+      {
+        group: 'Gemini Models',
+        family: 'gemini',
+        fiveHourPercent: 98,
+        fiveHourResetTime: new Date(now + 4 * 3600 * 1000).toISOString(),
+        weeklyPercent: 95,
+        weeklyResetTime: new Date(now + 132 * 3600 * 1000).toISOString(),
+      },
+      {
+        group: 'Claude and GPT models',
+        family: 'third_party',
+        fiveHourPercent: 100,
+        fiveHourResetTime: null,
+        weeklyPercent: 100,
+        weeklyResetTime: null,
+      },
+    ],
+  };
   return {
     activeAccountId: activeId,
+    pendingSwitch: null,
+    pendingAdd: null,
+    switchNotice: null,
     currentSession: {
       email: activeId === 'mock_acc_2' ? 'backup@example.com' : 'primary@example.com',
       planName: 'Google AI Pro',
       oauthSlot: 'classic',
-      lastQuota:
-        activeId === 'mock_acc_2'
-          ? { fiveHourPercent: 98, weeklyPercent: 95 }
-          : { fiveHourPercent: 64, weeklyPercent: 78 },
+      lastQuota: activeId === 'mock_acc_2' ? q2 : q1,
       sources: ['WinCred(classic)', 'app_storage'],
       hasCredentials: true,
       isSaved: true,
@@ -1260,7 +2083,7 @@ export function buildMockAccounts(activeId = 'mock_acc_1') {
         email: 'primary@example.com',
         planName: 'Google AI Pro',
         oauthSlot: 'classic',
-        lastQuota: { fiveHourPercent: 64, weeklyPercent: 78 },
+        lastQuota: q1,
         updatedAt: new Date().toISOString(),
         hasWinCred: true,
         hasStateDb: false,
@@ -1268,11 +2091,11 @@ export function buildMockAccounts(activeId = 'mock_acc_1') {
       },
       {
         id: 'mock_acc_2',
-        label: '备用号',
+        label: '备用 Pro',
         email: 'backup@example.com',
         planName: 'Google AI Pro',
         oauthSlot: 'classic',
-        lastQuota: { fiveHourPercent: 98, weeklyPercent: 95 },
+        lastQuota: q2,
         updatedAt: new Date().toISOString(),
         hasWinCred: true,
         hasStateDb: false,

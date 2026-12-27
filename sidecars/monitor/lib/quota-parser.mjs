@@ -63,14 +63,35 @@ function classifyBroadFamily(label = '') {
   return lower.trim() || 'other';
 }
 
-function parseWindowReset(resetTime) {
-  if (!resetTime) return { resetTime: null, secondsUntilReset: null, windowHint: '5H' };
-  const ts = typeof resetTime === 'number' ? resetTime : Date.parse(resetTime);
+function parseTimestampMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string') {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (typeof raw === 'object' && raw.seconds !== undefined && raw.seconds !== null) {
+    const sec = Number(raw.seconds);
+    const nanos = Number(raw.nanos || 0);
+    if (Number.isFinite(sec) && sec > 0) {
+      return sec * 1000 + Math.floor((Number.isFinite(nanos) ? nanos : 0) / 1e6);
+    }
+  }
+  return null;
+}
+
+function parseWindowReset(resetTime, explicitWindow = null) {
+  const defaultHint = explicitWindow === '7D' || explicitWindow === '5H' ? explicitWindow : '5H';
+  if (!resetTime) return { resetTime: null, secondsUntilReset: null, windowHint: defaultHint };
+  const ts = parseTimestampMs(resetTime);
   if (!Number.isFinite(ts)) {
-    return { resetTime: String(resetTime), secondsUntilReset: null, windowHint: '5H' };
+    return { resetTime: String(resetTime), secondsUntilReset: null, windowHint: defaultHint };
   }
   const diffSec = Math.max(0, Math.round((ts - Date.now()) / 1000));
-  const windowHint = diffSec > 6 * 3600 ? '7D' : '5H';
+  const windowHint = explicitWindow || (diffSec > 6 * 3600 ? '7D' : '5H');
   return {
     resetTime: new Date(ts).toISOString(),
     secondsUntilReset: diffSec,
@@ -109,17 +130,20 @@ export function resolveAgyCliPath(customPath = null) {
 }
 
 function isFiveHourBucket(bucket) {
-  const sig = `${bucket?.window || ''} ${bucket?.id || ''} ${bucket?.name || ''}`.toLowerCase();
+  const sig = `${bucket?.window || ''} ${bucket?.bucketId || ''} ${bucket?.id || ''} ${bucket?.displayName || ''} ${bucket?.name || ''}`.toLowerCase();
   return sig.includes('5h') || sig.includes('five hour') || sig.includes('five-hour');
 }
 
 function isWeeklyBucket(bucket) {
-  const sig = `${bucket?.window || ''} ${bucket?.id || ''} ${bucket?.name || ''}`.toLowerCase();
+  const sig = `${bucket?.window || ''} ${bucket?.bucketId || ''} ${bucket?.id || ''} ${bucket?.displayName || ''} ${bucket?.name || ''}`.toLowerCase();
   return sig.includes('week') || sig.includes('7d');
 }
 
 function extractFractionPercent(bucket) {
   if (!bucket || typeof bucket !== 'object') return null;
+  if (bucket.remaining?.case === 'remainingFraction' && typeof bucket.remaining.value === 'number') {
+    return clampPercent(bucket.remaining.value * 100);
+  }
   if (typeof bucket.remaining_fraction === 'number') return clampPercent(bucket.remaining_fraction * 100);
   if (typeof bucket.remainingFraction === 'number') return clampPercent(bucket.remainingFraction * 100);
   if (typeof bucket.remainingPercent === 'number') return clampPercent(bucket.remainingPercent);
@@ -239,6 +263,102 @@ export function parseUserStatusQuota(raw, store) {
 }
 
 /**
+ * Parse Language Server `RetrieveUserQuotaSummary` RPC response directly into
+ * grouped 5H + 7D buckets (no external `agy` CLI required).
+ */
+export function parseQuotaSummaryResponse(
+  raw,
+  store = null,
+  { planName = 'Google AI Plan', aiCredits = null } = {},
+) {
+  if (!raw || typeof raw !== 'object') return null;
+  const groups = raw?.response?.groups || raw?.groups;
+  if (!Array.isArray(groups) || groups.length === 0) return null;
+
+  const buckets = [];
+  for (let idx = 0; idx < groups.length; idx += 1) {
+    const grp = groups[idx];
+    if (!grp || typeof grp !== 'object') continue;
+    const groupName = String(grp.displayName || grp.name || `Model Group ${idx + 1}`).trim();
+    const rawBuckets = (Array.isArray(grp.buckets) ? grp.buckets : []).filter(
+      (b) => b && b.disabled !== true,
+    );
+    if (rawBuckets.length === 0) continue;
+
+    let fiveH = null;
+    let fiveHReset = { resetTime: null, secondsUntilReset: null };
+    let sevenD = null;
+    let sevenDReset = { resetTime: null, secondsUntilReset: null };
+
+    for (const b of rawBuckets) {
+      const pct = extractFractionPercent(b);
+      const weekly = isWeeklyBucket(b);
+      const fiveHour = !weekly && isFiveHourBucket(b);
+      const rawReset = b.resetTime ?? b.reset_time ?? b.resetTimeMs ?? null;
+      // When remaining is 100% and description is empty, server may omit/send placeholder resetTime
+      const ignoreReset = pct !== null && pct >= 100 && b.description === '';
+      const reset = ignoreReset
+        ? { resetTime: null, secondsUntilReset: null }
+        : parseWindowReset(rawReset, weekly ? '7D' : '5H');
+
+      if (weekly) {
+        sevenD = pct;
+        sevenDReset = reset;
+      } else if (fiveHour) {
+        fiveH = pct;
+        fiveHReset = reset;
+      }
+    }
+
+    if (fiveH === null && sevenD === null) continue;
+    const primary = fiveH ?? sevenD ?? 0;
+    const slug = groupName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || String(idx);
+    const id = `ls-summary:${slug}`;
+    const desc = String(grp.description || '');
+    const modelsMatch = desc.match(/Models within this group:\s*(.+)$/i);
+    const models = modelsMatch
+      ? modelsMatch[1].split(',').map((s) => s.trim()).filter(Boolean)
+      : [groupName];
+    const est = store
+      ? store.estimateDepletion(id, primary)
+      : { burnRatePerHour: null, estimatedHoursLeft: null };
+
+    buckets.push({
+      id,
+      group: groupName,
+      family: classifyBroadFamily(`${groupName} ${models.join(' ')}`),
+      models,
+      remainingPercent: primary,
+      fiveHourPercent: fiveH,
+      fiveHourResetTime: fiveHReset.resetTime,
+      fiveHourSecondsUntilReset: fiveHReset.secondsUntilReset,
+      weeklyPercent: sevenD,
+      weeklyResetTime: sevenDReset.resetTime,
+      weeklySecondsUntilReset: sevenDReset.secondsUntilReset,
+      windowType: fiveH !== null && sevenD !== null ? '5H+7D' : sevenD !== null ? '7D' : '5H',
+      resetTime: fiveHReset.resetTime || sevenDReset.resetTime,
+      secondsUntilReset: fiveHReset.secondsUntilReset ?? sevenDReset.secondsUntilReset,
+      burnRatePerHour: est.burnRatePerHour,
+      estimatedHoursLeft: est.estimatedHoursLeft,
+    });
+  }
+
+  if (buckets.length === 0) return null;
+
+  if (store) {
+    store.recordQuotaSample(buckets);
+  }
+
+  return {
+    source: 'ls-quota-summary',
+    planName: planName || 'Google AI Plan',
+    aiCredits,
+    buckets,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Parse `agy usage --json` stdout into normalized 5H + 7D grouped buckets.
  * Supports official `command.data.groups[].buckets[]` as well as legacy flat shapes.
  */
@@ -257,11 +377,13 @@ export function parseCliUsageOutput(parsed, store = null) {
 
       for (const b of rawBuckets) {
         const pct = extractFractionPercent(b);
-        const reset = parseWindowReset(b?.reset_time || b?.resetTime || null);
-        if (isFiveHourBucket(b)) {
+        const weekly = isWeeklyBucket(b);
+        const fiveHour = !weekly && isFiveHourBucket(b);
+        const reset = parseWindowReset(b?.reset_time || b?.resetTime || null, weekly ? '7D' : '5H');
+        if (fiveHour) {
           fiveH = pct;
           fiveHReset = reset;
-        } else if (isWeeklyBucket(b)) {
+        } else if (weekly) {
           sevenD = pct;
           sevenDReset = reset;
         }
@@ -368,16 +490,20 @@ export function parseCliUsageOutput(parsed, store = null) {
 }
 
 /**
- * Merge fast real-time LS RPC (5H) with cached `agy usage --json` (5H + 7D).
+ * Merge fast real-time LS RPC (5H) with grouped 5H + 7D quota source
+ * (`RetrieveUserQuotaSummary` or cached `agy usage --json`).
  */
-export function mergeQuotaSources(rpcQuota, cliQuota) {
-  const hasCli = Boolean(cliQuota && Array.isArray(cliQuota.buckets) && cliQuota.buckets.length > 0);
+export function mergeQuotaSources(rpcQuota, groupedQuota) {
+  const hasGrouped = Boolean(groupedQuota && Array.isArray(groupedQuota.buckets) && groupedQuota.buckets.length > 0);
   const hasRpc = Boolean(rpcQuota && Array.isArray(rpcQuota.buckets) && rpcQuota.buckets.length > 0);
 
-  if (!hasCli) return rpcQuota || null;
-  if (!hasRpc) return cliQuota;
+  if (!hasGrouped) return rpcQuota || null;
+  if (!hasRpc) return groupedQuota;
 
-  // Build freshest 5H map by broad model family from LS RPC
+  const nowMs = Date.now();
+  const isSummarySource = groupedQuota.source === 'ls-quota-summary';
+
+  // Build freshest 5H map by broad model family from GetUserStatus RPC
   const rpcByFamily = new Map();
   for (const rb of rpcQuota.buckets) {
     const fam = rb.family || classifyBroadFamily(`${rb.group} ${(rb.models || []).join(' ')}`);
@@ -393,23 +519,42 @@ export function mergeQuotaSources(rpcQuota, cliQuota) {
     }
   }
 
-  const mergedBuckets = cliQuota.buckets.map((cb) => {
+  const mergedBuckets = groupedQuota.buckets.map((cb) => {
     const fam = cb.family || classifyBroadFamily(`${cb.group} ${(cb.models || []).join(' ')}`);
     const liveFiveH = rpcByFamily.get(fam);
-    const fiveHourPercent = liveFiveH ? liveFiveH.fiveHourPercent : cb.fiveHourPercent;
+    const cbFiveResetMs = parseTimestampMs(cb.fiveHourResetTime);
+    const rpcFiveResetMs = liveFiveH ? parseTimestampMs(liveFiveH.fiveHourResetTime) : null;
+
+    // For RetrieveUserQuotaSummary, prefer its authoritative 5H unless its resetTime has already
+    // passed while GetUserStatus reports a fresher future resetTime. For cached CLI output, prefer live RPC 5H.
+    const preferRpcFiveH = Boolean(
+      liveFiveH &&
+        (!isSummarySource ||
+          cb.fiveHourPercent === null ||
+          (cbFiveResetMs !== null && cbFiveResetMs <= nowMs && rpcFiveResetMs !== null && rpcFiveResetMs > nowMs)),
+    );
+
+    const fiveHourPercent = preferRpcFiveH ? liveFiveH.fiveHourPercent : cb.fiveHourPercent;
     const fiveHourResetTime =
-      liveFiveH && liveFiveH.fiveHourResetTime ? liveFiveH.fiveHourResetTime : cb.fiveHourResetTime;
-    const fiveHourSecondsUntilReset =
-      liveFiveH && liveFiveH.fiveHourSecondsUntilReset !== null
+      preferRpcFiveH && liveFiveH.fiveHourResetTime ? liveFiveH.fiveHourResetTime : cb.fiveHourResetTime;
+
+    let fiveHourSecondsUntilReset =
+      preferRpcFiveH && liveFiveH.fiveHourSecondsUntilReset !== null
         ? liveFiveH.fiveHourSecondsUntilReset
         : cb.fiveHourSecondsUntilReset;
+    if (fiveHourResetTime) {
+      const ts = parseTimestampMs(fiveHourResetTime);
+      if (Number.isFinite(ts)) {
+        fiveHourSecondsUntilReset = Math.max(0, Math.round((ts - nowMs) / 1000));
+      }
+    }
 
     // Recompute live countdown seconds for 7D from ISO resetTime so cached values stay accurate
     let weeklySecondsUntilReset = cb.weeklySecondsUntilReset;
     if (cb.weeklyResetTime) {
-      const ts = Date.parse(cb.weeklyResetTime);
+      const ts = parseTimestampMs(cb.weeklyResetTime);
       if (Number.isFinite(ts)) {
-        weeklySecondsUntilReset = Math.max(0, Math.round((ts - Date.now()) / 1000));
+        weeklySecondsUntilReset = Math.max(0, Math.round((ts - nowMs) / 1000));
       }
     }
 
@@ -426,9 +571,9 @@ export function mergeQuotaSources(rpcQuota, cliQuota) {
   });
 
   return {
-    source: 'ls-rpc+agy-cli',
-    planName: rpcQuota.planName && rpcQuota.planName !== 'Google AI Plan' ? rpcQuota.planName : cliQuota.planName,
-    aiCredits: rpcQuota.aiCredits ?? cliQuota.aiCredits ?? null,
+    source: isSummarySource ? 'ls-rpc+quota-summary' : 'ls-rpc+agy-cli',
+    planName: rpcQuota.planName && rpcQuota.planName !== 'Google AI Plan' ? rpcQuota.planName : groupedQuota.planName,
+    aiCredits: rpcQuota.aiCredits ?? groupedQuota.aiCredits ?? null,
     buckets: mergedBuckets,
     updatedAt: new Date().toISOString(),
   };

@@ -80,6 +80,7 @@ export class LsRpcClient {
     this.timeoutMs = options.timeoutMs ?? 4_000;
     this.ttlMap = {
       GetUserStatus: 5_000,
+      RetrieveUserQuotaSummary: 10_000,
       GetAvailableModels: 10_000,
       GetAllCascadeTrajectories: 3_000,
       GetCascadeTrajectorySteps: 2_000,

@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   showContextSegment: true,
   showCacheSegment: true,
   autoRestartOnSwitch: true,
+  autoCheckUpdates: true,
   themeMode: 'system', // 'system' | 'light' | 'dark'
 };
 

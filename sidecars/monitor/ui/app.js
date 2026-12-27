@@ -32,17 +32,35 @@ function formatTokens(n) {
   return String(Math.round(n));
 }
 
-function formatDuration(sec, pct = null) {
-  if (sec === null || sec === undefined || !Number.isFinite(sec)) {
+function formatClockShort(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatDuration(sec, pct = null, isoTime = null) {
+  let effectiveSec = sec;
+  if (isoTime) {
+    const ts = Date.parse(isoTime);
+    if (Number.isFinite(ts)) {
+      effectiveSec = Math.max(0, Math.round((ts - Date.now()) / 1000));
+    }
+  }
+  if (effectiveSec === null || effectiveSec === undefined || !Number.isFinite(effectiveSec)) {
     return pct !== null && pct !== undefined && Number(pct) >= 99.5 ? '已满额' : '--';
   }
-  if (sec <= 0) return '即将重置';
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d}天 ${h}小时`;
-  if (h > 0) return `${h}小时 ${m}分`;
-  return `${m}分钟`;
+  if (effectiveSec <= 0) return '即将重置';
+  const d = Math.floor(effectiveSec / 86400);
+  const h = Math.floor((effectiveSec % 86400) / 3600);
+  const m = Math.floor((effectiveSec % 3600) / 60);
+  const clock = formatClockShort(isoTime);
+  const suffix = clock ? ` (${clock})` : '';
+  if (d > 0) return `${d}天 ${h}小时${suffix}`;
+  if (h > 0) return `${h}小时 ${m}分${suffix}`;
+  return `${m}分钟${suffix}`;
 }
 
 function formatMMSS(sec) {
@@ -173,7 +191,7 @@ function renderQuotas(quota, settings) {
         <div class="quota-win">
           <div class="quota-win-row">
             <span class="quota-win-label"><span class="win-tag">5H</span> <span class="quota-pct ${getLevel(pct5h)}">${pct5h}%</span></span>
-            <span class="quota-reset">重置：${escapeHtml(formatDuration(sec5h, pct5h))}</span>
+            <span class="quota-reset">重置：${escapeHtml(formatDuration(sec5h, pct5h, b.fiveHourResetTime))}</span>
           </div>
           <div class="progress-track slim">
             <div class="progress-fill ${getLevel(pct5h)}" style="width: ${Math.min(100, Math.max(0, pct5h))}%"></div>
@@ -187,14 +205,14 @@ function renderQuotas(quota, settings) {
         <div class="quota-win">
           <div class="quota-win-row">
             <span class="quota-win-label"><span class="win-tag w7d">7D</span> <span class="quota-pct ${getLevel(pct7d)}">${pct7d}%</span></span>
-            <span class="quota-reset">重置：${escapeHtml(formatDuration(sec7d, pct7d))}</span>
+            <span class="quota-reset">重置：${escapeHtml(formatDuration(sec7d, pct7d, b.weeklyResetTime))}</span>
           </div>
           <div class="progress-track slim">
             <div class="progress-fill ${getLevel(pct7d)}" style="width: ${Math.min(100, Math.max(0, pct7d))}%"></div>
           </div>
         </div>
       `
-      : '<div class="quota-sub"><span>7D 周额度同步中...</span></div>';
+      : '<div class="quota-sub"><span>7D 周额度暂不可用</span></div>';
 
     const item = document.createElement('div');
     item.className = 'quota-item';

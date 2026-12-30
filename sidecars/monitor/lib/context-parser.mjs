@@ -150,6 +150,139 @@ export function extractTrajectoryLastModifiedMs(conversationId, trajectoriesRes)
   return toTimestampMs(summary.lastModifiedTime || summary.updatedAt || summary.lastUserViewTime);
 }
 
+function classifyRunState(rawStatus, notFullyIdle = false) {
+  const s = String(rawStatus || '').trim().toUpperCase();
+  if (s) {
+    if (/(RUNNING|CANCELLING|EXECUTING|IN_PROGRESS|STREAMING)/.test(s)) {
+      return 'running';
+    }
+    if (/(WAITING|APPROVAL|PERMISSION|CONFIRM|USER_INPUT|NEEDS_USER)/.test(s)) {
+      return 'waiting';
+    }
+    if (/(IDLE|COMPLETED|DONE|STOPPED|FAILED|ERROR|CANCELLED)/.test(s)) {
+      return 'idle';
+    }
+  }
+  return notFullyIdle ? 'running' : 'idle';
+}
+
+const RUN_STATE_PRIORITY = { idle: 0, waiting: 1, running: 2 };
+
+/**
+ * Extract currently running or waiting-for-user tasks by merging
+ * GetAllCascadeTrajectories and product.v1.ConversationService/ListConversations.
+ */
+export function extractRunningTasks(trajectoriesRes, conversationsRes = null) {
+  const byId = new Map();
+
+  const upsert = (id, { title = '', summary = '', state = 'idle', rawStatus = '', updatedAtMs = 0 }) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    const prev = byId.get(cleanId);
+    const cleanTitle = String(title || '').trim();
+    const cleanSummary = String(summary || '').trim();
+    const ts = Number.isFinite(updatedAtMs) ? updatedAtMs : 0;
+
+    if (!prev) {
+      byId.set(cleanId, {
+        id: cleanId,
+        title: cleanTitle,
+        summary: cleanSummary,
+        state,
+        rawStatus: String(rawStatus || ''),
+        updatedAtMs: ts,
+      });
+      return;
+    }
+
+    if ((RUN_STATE_PRIORITY[state] ?? 0) > (RUN_STATE_PRIORITY[prev.state] ?? 0)) {
+      prev.state = state;
+      if (rawStatus) prev.rawStatus = String(rawStatus);
+    }
+    if (cleanTitle && !prev.title) prev.title = cleanTitle;
+    if (cleanSummary && !prev.summary) prev.summary = cleanSummary;
+    if (ts > prev.updatedAtMs) prev.updatedAtMs = ts;
+  };
+
+  // 1. ConversationService/ListConversations (explicit runState & annotations.title)
+  const convList = Array.isArray(conversationsRes?.conversations)
+    ? conversationsRes.conversations
+    : [];
+  for (const conv of convList) {
+    if (!conv || typeof conv !== 'object') continue;
+    const id = conv.id || conv.conversationId || '';
+    const rawState = conv.state?.runState || conv.runState || '';
+    const state = classifyRunState(rawState, false);
+    const title = conv.annotations?.title || conv.title || '';
+    const summary = conv.state?.summary || conv.summary || '';
+    const updatedAtMs =
+      toTimestampMs(conv.state?.updateTime || conv.updateTime || conv.metadata?.createTime) || 0;
+    upsert(id, { title, summary, state, rawStatus: rawState, updatedAtMs });
+  }
+
+  // 2. GetAllCascadeTrajectories (in-memory active trajectories, including waiting states)
+  const summaries =
+    trajectoriesRes?.trajectorySummaries ||
+    trajectoriesRes?.trajectories ||
+    {};
+  const entries = Array.isArray(summaries)
+    ? summaries.map((item) => [item?.cascadeId || item?.id || item?.trajectoryId, item])
+    : Object.entries(summaries || {});
+
+  for (const [id, item] of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const rawStatus = item.status || item.runStatus || item.runState || '';
+    const state = classifyRunState(rawStatus, Boolean(item.notFullyIdle));
+    const title = item.annotations?.title || item.title || '';
+    const summary = item.summary || '';
+    const updatedAtMs =
+      toTimestampMs(item.lastModifiedTime || item.updatedAt || item.lastUserViewTime) || 0;
+    upsert(id, { title, summary, state, rawStatus, updatedAtMs });
+  }
+
+  return Array.from(byId.values())
+    .filter((item) => item.state === 'running' || item.state === 'waiting')
+    .sort((a, b) => (RUN_STATE_PRIORITY[b.state] - RUN_STATE_PRIORITY[a.state]) || (b.updatedAtMs - a.updatedAtMs))
+    .map(({ id, title, summary, state, rawStatus, updatedAtMs }) => ({
+      id,
+      title: title || summary || '',
+      summary,
+      state,
+      rawStatus,
+      updatedAt: updatedAtMs > 0 ? new Date(updatedAtMs).toISOString() : null,
+    }));
+}
+
+export function buildMockRunningTasks() {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'preview-task-1',
+      title: 'Task Loading State Preview',
+      summary: '正在分析左侧栏 DOM 并渲染方案 B 旋转加载态',
+      state: 'running',
+      rawStatus: 'CASCADE_RUN_STATUS_RUNNING',
+      updatedAt: now,
+    },
+    {
+      id: 'preview-task-2',
+      title: 'Antigravity 插件本地化修改',
+      summary: '正在运行单元测试与构建检查',
+      state: 'running',
+      rawStatus: 'RUN_STATE_RUNNING',
+      updatedAt: now,
+    },
+    {
+      id: 'preview-task-3',
+      title: 'Codex KB 远端定时任务',
+      summary: '等待用户确认执行计划',
+      state: 'waiting',
+      rawStatus: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+      updatedAt: now,
+    },
+  ];
+}
+
 /**
  * Parse GetCascadeTrajectoryGeneratorMetadata + GetCascadeTrajectorySteps
  * into real-time context watermark, cache hit rate, and Prompt Cache countdown state.

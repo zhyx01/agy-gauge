@@ -259,12 +259,13 @@ export function buildBootstrapScript({ apiBaseUrl, uiToken, bootVersion = '0.2.0
         if (typeof window.__AGY_GAUGE_DESTROY__ === 'function') {
           try { window.__AGY_GAUGE_DESTROY__(); } catch {}
         }
-        for (const oldId of ['agy-gauge-settings-loader', 'agy-gauge-overlay-loader']) {
+        for (const oldId of ['agy-gauge-settings-loader', 'agy-gauge-overlay-loader', 'agy-gauge-sidebar-loader']) {
           const oldEl = document.getElementById(oldId);
           if (oldEl) oldEl.remove();
         }
         window.__AGY_GAUGE_LOADED__ = false;
         window.__AGY_GAUGE_SETTINGS__ = null;
+        window.__AGY_GAUGE_SIDEBAR__ = null;
       }
       window.__AGY_GAUGE_CONFIG__ = { apiBaseUrl: BASE, uiToken: TOKEN, bootVersion: VER };
       const q = (TOKEN ? '?token=' + encodeURIComponent(TOKEN) + '&v=' : '?v=') + Date.now();
@@ -279,6 +280,7 @@ export function buildBootstrapScript({ apiBaseUrl, uiToken, bootVersion = '0.2.0
       };
       loadScript('agy-gauge-settings-loader', '/settings-modal.js');
       loadScript('agy-gauge-overlay-loader', '/composer-overlay.js');
+      loadScript('agy-gauge-sidebar-loader', '/sidebar-loading.js');
       return 'injected';
     } catch (e) {
       return 'error:' + (e && e.message);

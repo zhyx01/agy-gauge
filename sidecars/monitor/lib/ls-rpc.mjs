@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 
-const SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
+const DEFAULT_SERVICE = 'exa.language_server_pb.LanguageServerService';
 
 export function getLsConfig() {
   const address = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
@@ -29,7 +29,16 @@ export function getLsConfig() {
   };
 }
 
-function sendConnectRequest({ protocol, host, port, method, body, csrfToken, timeoutMs }) {
+function sendConnectRequest({
+  protocol,
+  host,
+  port,
+  service = DEFAULT_SERVICE,
+  method,
+  body,
+  csrfToken,
+  timeoutMs,
+}) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body ?? {});
     const transport = protocol === 'https' ? https : http;
@@ -37,7 +46,7 @@ function sendConnectRequest({ protocol, host, port, method, body, csrfToken, tim
       {
         hostname: host,
         port,
-        path: `${SERVICE_PREFIX}${method}`,
+        path: `/${service}/${method}`,
         method: 'POST',
         timeout: timeoutMs,
         rejectUnauthorized: false, // Antigravity loopback LS uses a self-signed cert
@@ -45,7 +54,12 @@ function sendConnectRequest({ protocol, host, port, method, body, csrfToken, tim
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
           'Connect-Protocol-Version': '1',
-          ...(csrfToken ? { 'X-Codeium-Csrf-Token': csrfToken } : {}),
+          ...(csrfToken
+            ? {
+                'X-Codeium-Csrf-Token': csrfToken,
+                'x-antigravity-csrf-token': csrfToken,
+              }
+            : {}),
         },
       },
       (res) => {
@@ -82,7 +96,8 @@ export class LsRpcClient {
       GetUserStatus: 5_000,
       RetrieveUserQuotaSummary: 10_000,
       GetAvailableModels: 10_000,
-      GetAllCascadeTrajectories: 3_000,
+      GetAllCascadeTrajectories: 2_000,
+      ListConversations: 2_000,
       GetCascadeTrajectorySteps: 2_000,
       GetCascadeTrajectoryGeneratorMetadata: 2_000,
       ...(options.ttlMap || {}),
@@ -104,13 +119,13 @@ export class LsRpcClient {
     }
   }
 
-  async call(method, body = {}, { bypassCache = false } = {}) {
+  async call(method, body = {}, { bypassCache = false, service = DEFAULT_SERVICE } = {}) {
     const cfg = getLsConfig();
     if (!cfg.available) {
       throw new Error('ANTIGRAVITY_LS_ADDRESS is not set');
     }
 
-    const cacheKey = `${method}:${JSON.stringify(body)}`;
+    const cacheKey = `${service === DEFAULT_SERVICE ? '' : `${service}/`}${method}:${JSON.stringify(body)}`;
     const ttl = this.ttlMap[method] ?? 0;
 
     if (!bypassCache && ttl > 0) {
@@ -136,6 +151,7 @@ export class LsRpcClient {
             protocol,
             host: cfg.host,
             port: cfg.port,
+            service,
             method,
             body,
             csrfToken: cfg.csrfToken,

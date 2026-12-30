@@ -7,6 +7,8 @@ import { AccountManager, buildMockAccounts } from './lib/account-manager.mjs';
 import { CdpInjector } from './lib/cdp-injector.mjs';
 import {
   buildMockContextData,
+  buildMockRunningTasks,
+  extractRunningTasks,
   extractTrajectoryLastModifiedMs,
   parseContextAndCache,
   resolveActiveConversationId,
@@ -131,7 +133,7 @@ function serveStaticAsset(res, relPath) {
     const html = content
       .toString('utf8')
       .replace(
-        /(href|src)="(\.?\/?(?:styles\.css|app\.js|composer-overlay\.js|settings-modal\.js))"/g,
+        /(href|src)="(\.?\/?(?:styles\.css|app\.js|composer-overlay\.js|settings-modal\.js|sidebar-loading\.js))"/g,
         `$1="$2?${tokenParam}"`,
       );
     content = Buffer.from(html, 'utf8');
@@ -190,6 +192,44 @@ function extractEmailFromUserStatus(userStatus) {
   return '';
 }
 
+async function fetchRunningTasks({ forceMock = false, bypassCache = false, trajectoriesRes = null } = {}) {
+  const settings = store.getSettings();
+  const lsCfg = getLsConfig();
+  if (forceMock || !lsCfg.available) {
+    return {
+      mode: forceMock ? 'mock' : 'standalone-preview',
+      lsConnected: lsCfg.available,
+      showSidebarLoading: settings.showSidebarLoading !== false,
+      themeMode: settings.themeMode || 'system',
+      tasks: buildMockRunningTasks(),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  const [trajResult, convResult] = await Promise.allSettled([
+    trajectoriesRes
+      ? Promise.resolve(trajectoriesRes)
+      : rpc.call('GetAllCascadeTrajectories', {}, { bypassCache }),
+    rpc.call(
+      'ListConversations',
+      { pageSize: 50, includeArchived: false },
+      { bypassCache, service: 'product.v1.ConversationService' },
+    ),
+  ]);
+
+  const resolvedTraj = trajResult.status === 'fulfilled' ? trajResult.value : null;
+  const resolvedConv = convResult.status === 'fulfilled' ? convResult.value : null;
+
+  return {
+    mode: 'live',
+    lsConnected: true,
+    showSidebarLoading: settings.showSidebarLoading !== false,
+    themeMode: settings.themeMode || 'system',
+    tasks: extractRunningTasks(resolvedTraj, resolvedConv),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 async function buildStatusSnapshot({
   conversationId = '',
   forceMock = false,
@@ -219,6 +259,7 @@ async function buildStatusSnapshot({
       settings,
       quota,
       context,
+      runningTasks: buildMockRunningTasks(),
       accounts: buildMockAccounts(mockActiveAccountId),
       update: mockUpdate ? buildMockUpdateStatus() : updMgr.getPublicStatus(),
       warning: lsCfg.available ? null : '未检测到 ANTIGRAVITY_LS_ADDRESS，当前以预览数据运行',
@@ -227,6 +268,8 @@ async function buildStatusSnapshot({
 
   let quota = null;
   let context = null;
+  let runningTasks = [];
+  let cachedTrajRes = null;
   let newTurnDetected = false;
   const errors = [];
 
@@ -237,6 +280,7 @@ async function buildStatusSnapshot({
     let trajRes = null;
     try {
       trajRes = await rpc.call('GetAllCascadeTrajectories', {}, { bypassCache });
+      cachedTrajRes = trajRes;
     } catch {
       trajRes = null;
     }
@@ -481,6 +525,13 @@ async function buildStatusSnapshot({
     bypassCache,
   });
 
+  try {
+    const rt = await fetchRunningTasks({ forceMock: false, bypassCache, trajectoriesRes: cachedTrajRes });
+    runningTasks = rt.tasks || [];
+  } catch {
+    runningTasks = [];
+  }
+
   return {
     mode: 'live',
     lsConnected: true,
@@ -488,6 +539,7 @@ async function buildStatusSnapshot({
     settings,
     quota,
     context,
+    runningTasks,
     accounts: mgr.listPublicAccounts(currentSession),
     update: updMgr.getPublicStatus(),
     warning: errors.length ? errors.join(' | ') : null,
@@ -537,9 +589,17 @@ export function createServer({
         (pathname === '/styles.css' ||
           pathname === '/app.js' ||
           pathname === '/composer-overlay.js' ||
-          pathname === '/settings-modal.js')
+          pathname === '/settings-modal.js' ||
+          pathname === '/sidebar-loading.js')
       ) {
         return serveStaticAsset(res, pathname.slice(1));
+      }
+
+      if (req.method === 'GET' && pathname === '/api/running-tasks') {
+        const forceMock = urlObj.searchParams.get('mock') === '1';
+        const bypassCache = urlObj.searchParams.get('refresh') === '1';
+        const result = await fetchRunningTasks({ forceMock, bypassCache });
+        return sendJson(res, 200, result);
       }
 
       if (req.method === 'GET' && pathname === '/api/status') {

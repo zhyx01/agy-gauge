@@ -3087,5 +3087,8 @@
     if (window.__AGY_GAUGE_SETTINGS__ && typeof window.__AGY_GAUGE_SETTINGS__.destroy === 'function') {
       window.__AGY_GAUGE_SETTINGS__.destroy();
     }
+    if (window.__AGY_GAUGE_SIDEBAR__ && typeof window.__AGY_GAUGE_SIDEBAR__.destroy === 'function') {
+      window.__AGY_GAUGE_SIDEBAR__.destroy();
+    }
   };
 })();

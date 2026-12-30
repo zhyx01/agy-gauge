@@ -15,7 +15,11 @@ import {
   CdpInjector,
   detectDevToolsActivePort,
 } from '../sidecars/monitor/lib/cdp-injector.mjs';
-import { parseContextAndCache, resolveActiveConversationId } from '../sidecars/monitor/lib/context-parser.mjs';
+import {
+  extractRunningTasks,
+  parseContextAndCache,
+  resolveActiveConversationId,
+} from '../sidecars/monitor/lib/context-parser.mjs';
 import {
   mergeQuotaSources,
   parseCliUsageOutput,
@@ -2155,4 +2159,366 @@ test('UpdateManager checks GitHub Releases, dismisses versions, safely self-upda
 
   fs.rmSync(tmpData, { recursive: true, force: true });
   fs.rmSync(tmpPlugin, { recursive: true, force: true });
+});
+
+test('extractRunningTasks merges GetAllCascadeTrajectories and ConversationService/ListConversations cleanly', () => {
+  const trajectoriesRes = {
+    trajectorySummaries: {
+      'conv-running-1': {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        summary: 'Running via trajectories',
+        annotations: { title: 'Task Alpha' },
+        lastModifiedTime: '2026-12-30T07:50:00Z',
+      },
+      'conv-waiting-1': {
+        status: 'CASCADE_RUN_STATUS_WAITING_FOR_USER',
+        summary: 'Needs approval',
+        lastModifiedTime: '2026-12-30T07:49:00Z',
+      },
+      'conv-idle-1': {
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: false,
+        summary: 'Done task',
+        lastModifiedTime: '2026-12-30T07:40:00Z',
+      },
+    },
+  };
+
+  const conversationsRes = {
+    conversations: [
+      {
+        id: 'conv-running-1',
+        annotations: { title: 'Task Alpha' },
+        state: { runState: 'RUN_STATE_RUNNING', summary: 'Running via conv', updateTime: '2026-12-30T07:51:00Z' },
+      },
+      {
+        id: 'conv-running-2',
+        annotations: { title: 'Task Beta' },
+        state: { runState: 'RUN_STATE_CANCELLING', summary: 'Cancelling task', updateTime: '2026-12-30T07:52:00Z' },
+      },
+      {
+        id: 'conv-idle-1',
+        annotations: { title: 'Done Task' },
+        state: { runState: 'RUN_STATE_IDLE', summary: 'Done', updateTime: '2026-12-30T07:40:00Z' },
+      },
+    ],
+  };
+
+  const tasks = extractRunningTasks(trajectoriesRes, conversationsRes);
+  assert.equal(tasks.length, 3);
+  // Running tasks sorted before waiting, most recent first
+  assert.equal(tasks[0].id, 'conv-running-2');
+  assert.equal(tasks[0].state, 'running');
+  assert.equal(tasks[0].title, 'Task Beta');
+  assert.equal(tasks[1].id, 'conv-running-1');
+  assert.equal(tasks[1].state, 'running');
+  assert.equal(tasks[1].title, 'Task Alpha');
+  assert.equal(tasks[2].id, 'conv-waiting-1');
+  assert.equal(tasks[2].state, 'waiting');
+  assert.equal(tasks[2].title, 'Needs approval');
+});
+
+test('sidebar loading setting, bootstrap injection, HTTP endpoints, and preview markup work end-to-end', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sl-store-'));
+  const store = new LocalStore(tmpDir);
+  assert.equal(store.getSettings().showSidebarLoading, true);
+  assert.equal(store.updateSettings({ showSidebarLoading: false }).showSidebarLoading, false);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  const bootstrap = buildBootstrapScript({
+    apiBaseUrl: 'http://127.0.0.1:18765',
+    uiToken: 'tok',
+    bootVersion: '0.5.0-1',
+  });
+  assert.ok(bootstrap.includes('/sidebar-loading.js'));
+  assert.ok(bootstrap.includes('agy-gauge-sidebar-loader'));
+
+  const previewHtml = fs.readFileSync(path.resolve(process.cwd(), 'sidecars/monitor/ui/preview.html'), 'utf8');
+  assert.ok(previewHtml.includes('data-agy-sidebar-list'));
+  assert.ok(previewHtml.includes('/sidebar-loading.js'));
+
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const rt = await fetch(`http://127.0.0.1:${port}/api/running-tasks?mock=1`).then((r) => r.json());
+    assert.equal(rt.mode, 'mock');
+    assert.equal(typeof rt.showSidebarLoading, 'boolean');
+    assert.ok(Array.isArray(rt.tasks) && rt.tasks.length >= 2);
+    assert.equal(rt.tasks[0].state, 'running');
+
+    const st = await fetch(`http://127.0.0.1:${port}/api/status?mock=1`).then((r) => r.json());
+    assert.ok(Array.isArray(st.runningTasks) && st.runningTasks.length >= 2);
+
+    const jsRes = await fetch(`http://127.0.0.1:${port}/sidebar-loading.js`);
+    assert.equal(jsRes.status, 200);
+    const jsBody = await jsRes.text();
+    assert.ok(jsBody.includes('__AGY_GAUGE_SIDEBAR__'));
+  } finally {
+    server.close();
+  }
+});
+
+test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + spinner/dot, and cleans up cleanly', async () => {
+  const sidebarSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'sidecars/monitor/ui/sidebar-loading.js'),
+    'utf8',
+  );
+
+  // Minimal DOM mock supporting sidebar-loading.js selectors, attributes, and child manipulation
+  class MockNode {
+    constructor(tagName = 'DIV', attrs = {}) {
+      this.nodeType = 1;
+      this.tagName = tagName.toUpperCase();
+      this.attrs = new Map();
+      this.style = { position: '', paddingRight: '' };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.textContent = '';
+      this.innerHTML = '';
+      this._rect = { left: 10, top: 10, width: 220, height: 34 };
+      this.classList = {
+        _set: new Set(),
+        contains: (c) => this.classList._set.has(c),
+        add: (c) => this.classList._set.add(c),
+      };
+      for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
+    }
+    get id() {
+      return this.attrs.get('id') || '';
+    }
+    set id(v) {
+      this.attrs.set('id', String(v));
+    }
+    get className() {
+      return this.attrs.get('class') || '';
+    }
+    set className(v) {
+      this.attrs.set('class', String(v));
+      this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    get childNodes() {
+      const nodes = [];
+      if (this.textContent) nodes.push({ nodeType: 3, nodeValue: this.textContent });
+      return nodes.concat(this.children);
+    }
+    getAttribute(k) {
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'class') this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean));
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    appendChild(ch) {
+      ch.parentElement = this;
+      ch.isConnected = this.isConnected;
+      this.children.push(ch);
+      return ch;
+    }
+    insertBefore(ch, ref) {
+      ch.parentElement = this;
+      ch.isConnected = this.isConnected;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(ch);
+      else this.children.splice(idx, 0, ch);
+      return ch;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+      this.isConnected = false;
+    }
+    contains(other) {
+      if (other === this) return true;
+      return this.children.some((c) => c.contains(other));
+    }
+    getBoundingClientRect() {
+      return this._rect;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSimpleSelector(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelector(sel) {
+      if (sel.startsWith(':scope > ')) {
+        const sub = sel.slice(':scope > '.length);
+        return this.children.find((c) => matchesSimpleSelector(c, sub)) || null;
+      }
+      return this.querySelectorAll(sel)[0] || null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (matchesSimpleSelector(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  function matchesSingleSelector(el, raw) {
+    const s = raw.trim();
+    if (!s) return false;
+    if (s.includes('[data-agy-gauge-owned="1"]')) {
+      if (el.getAttribute('data-agy-gauge-owned') !== '1') return false;
+    }
+    if (s.startsWith('.agy-sl-bar')) return el.classList.contains('agy-sl-bar');
+    if (s.startsWith('.agy-sl-indicator')) return el.classList.contains('agy-sl-indicator');
+    if (s === '[data-agy-sidebar-list]') return el.getAttribute('data-agy-sidebar-list') !== null;
+    if (s === '[data-agy-task-id]') return el.getAttribute('data-agy-task-id') !== null;
+    if (s === '[data-conversation-id]') return el.getAttribute('data-conversation-id') !== null;
+    if (s === '[data-cascade-id]') return el.getAttribute('data-cascade-id') !== null;
+    if (s === 'a[href*="/c/"]') return el.tagName === 'A' && (el.getAttribute('href') || '').includes('/c/');
+    if (s === '[role="dialog"]') return el.getAttribute('role') === 'dialog';
+    if (s === '[aria-modal="true"]') return el.getAttribute('aria-modal') === 'true';
+    if (s === '[data-agy-gauge-owned="1"]') return el.getAttribute('data-agy-gauge-owned') === '1';
+    if (s === '[data-testid="settings-button"]') return el.getAttribute('data-testid') === 'settings-button';
+    if (/^[a-z]+$/i.test(s)) return el.tagName === s.toUpperCase();
+    return false;
+  }
+
+  function matchesSimpleSelector(el, sel) {
+    return sel.split(',').some((part) => matchesSingleSelector(el, part));
+  }
+
+  const head = new MockNode('HEAD');
+  const body = new MockNode('BODY');
+  const html = new MockNode('HTML');
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const sidebarList = new MockNode('DIV', { 'data-agy-sidebar-list': '' });
+  sidebarList._rect = { left: 0, top: 40, width: 230, height: 420 };
+  const row1 = new MockNode('A', { href: '/c/id-run-1' });
+  row1.textContent = 'Implement Sidebar Loading';
+  const row2 = new MockNode('BUTTON');
+  row2.textContent = 'Review Release Notes';
+  const row3 = new MockNode('A', { href: '/c/id-idle-3' });
+  row3.textContent = 'Old Idle Task';
+  sidebarList.appendChild(row1);
+  sidebarList.appendChild(row2);
+  sidebarList.appendChild(row3);
+  body.appendChild(sidebarList);
+
+  const listeners = new Map();
+  const mockWin = {
+    location: { origin: 'http://127.0.0.1:18765', pathname: '/c/id-run-1', search: '' },
+    innerHeight: 800,
+    __AGY_GAUGE_CONFIG__: { apiBaseUrl: 'http://127.0.0.1:18765', uiToken: '' },
+    addEventListener: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      const list = listeners.get(ev);
+      if (list) listeners.set(ev, list.filter((f) => f !== fn));
+    },
+    getComputedStyle: (el) => ({
+      display: el === row1 ? 'flex' : 'block',
+      position: el.style.position || 'static',
+      paddingRight: el.style.paddingRight || '10px',
+      backgroundColor: 'rgb(255, 255, 255)',
+    }),
+    requestAnimationFrame: (fn) => {
+      fn();
+      return 1;
+    },
+    cancelAnimationFrame: () => {},
+  };
+
+  const mockDoc = {
+    documentElement: html,
+    head,
+    body,
+    visibilityState: 'visible',
+    createElement: (tag) => new MockNode(tag),
+    getElementById: (id) => {
+      const all = [html, ...html.querySelectorAll('style, div, a, button')];
+      return all.find((n) => n.id === id) || null;
+    },
+    querySelector: (sel) => html.querySelector(sel),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const ctx = {
+    window: mockWin,
+    document: mockDoc,
+    URLSearchParams,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        showSidebarLoading: true,
+        themeMode: 'light',
+        tasks: [
+          { id: 'id-run-1', title: 'Implement Sidebar Loading', summary: '', state: 'running' },
+          { id: 'id-wait-2', title: 'Review Release Notes', summary: '', state: 'waiting' },
+        ],
+      }),
+    }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+
+  vm.runInNewContext(sidebarSrc, ctx);
+  await new Promise((r) => setImmediate(r));
+
+  // Verify row1 matched by href ID (running, flex inline) & row2 matched by title fallback (waiting, block overlay)
+  assert.equal(row1.getAttribute('data-agy-gauge-task-state'), 'running');
+  assert.ok(row1.querySelector(':scope > .agy-sl-bar[data-agy-gauge-owned="1"]'));
+  const ind1 = row1.querySelector(':scope > .agy-sl-indicator[data-agy-gauge-owned="1"]');
+  assert.ok(ind1);
+  assert.equal(ind1.getAttribute('data-state'), 'running');
+  assert.equal(ind1.getAttribute('data-agy-gauge-sl-pos'), 'inline');
+  assert.ok(ind1.innerHTML.includes('agy-sl-spinner'));
+
+  assert.equal(row2.getAttribute('data-agy-gauge-task-state'), 'waiting');
+  const ind2 = row2.querySelector(':scope > .agy-sl-indicator[data-agy-gauge-owned="1"]');
+  assert.ok(ind2);
+  assert.equal(ind2.getAttribute('data-state'), 'waiting');
+  assert.equal(ind2.getAttribute('data-agy-gauge-sl-pos'), 'overlay');
+  assert.ok(ind2.innerHTML.includes('agy-sl-wait-dot'));
+  assert.equal(row2.style.paddingRight, '28px');
+
+  assert.equal(row3.getAttribute('data-agy-gauge-task-state'), null);
+
+  // Turning off showSidebarLoading via settings event removes decorations & restores styles
+  for (const fn of listeners.get('agy-gauge:settings-updated') || []) {
+    fn({ detail: { showSidebarLoading: false } });
+  }
+  assert.equal(row1.getAttribute('data-agy-gauge-task-state'), null);
+  assert.equal(row2.getAttribute('data-agy-gauge-task-state'), null);
+  assert.equal(row2.style.paddingRight, '');
+  assert.equal(mockWin.__AGY_GAUGE_SIDEBAR__.getState().decoratedCount, 0);
+
+  // Re-enabling restores decorations, and destroy removes style + state
+  for (const fn of listeners.get('agy-gauge:settings-updated') || []) {
+    fn({ detail: { showSidebarLoading: true, themeMode: 'dark' } });
+  }
+  assert.equal(row1.getAttribute('data-agy-gauge-sl-theme'), 'dark');
+  mockWin.__AGY_GAUGE_SIDEBAR__.destroy();
+  assert.equal(mockWin.__AGY_GAUGE_SIDEBAR__, null);
+  assert.equal(mockDoc.getElementById('agy-gauge-sidebar-loading-style'), null);
+  assert.equal(row1.getAttribute('data-agy-gauge-task-state'), null);
 });

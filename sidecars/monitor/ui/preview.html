@@ -63,6 +63,41 @@
       color: #0f172a;
       font-weight: 600;
     }
+    .sidebar-section-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748b;
+      padding: 14px 10px 6px;
+      letter-spacing: 0.02em;
+    }
+    .task-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .task-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      color: #334155;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.14s ease;
+    }
+    .task-item:hover {
+      background: rgba(148, 163, 184, 0.14);
+    }
+    .task-item-title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .sidebar-bottom {
       display: flex;
       flex-direction: column;
@@ -240,6 +275,13 @@
         <div class="nav-item">工作区</div>
         <div class="nav-item">Plugins</div>
       </div>
+      <div class="sidebar-section-title">最近任务（点击切换运行态）</div>
+      <div class="task-list" data-agy-sidebar-list id="previewTaskList">
+        <a class="task-item" href="#/c/preview-task-1" data-agy-task-id="preview-task-1"><span class="task-item-title">Task Loading State Preview</span></a>
+        <a class="task-item" href="#/c/preview-task-2" data-agy-task-id="preview-task-2"><span class="task-item-title">Antigravity 插件本地化修改</span></a>
+        <a class="task-item" href="#/c/preview-task-3" data-agy-task-id="preview-task-3"><span class="task-item-title">Codex KB 远端定时任务</span></a>
+        <a class="task-item" href="#/c/preview-task-4" data-agy-task-id="preview-task-4"><span class="task-item-title">Organize Resume Files</span></a>
+      </div>
     </div>
     <div class="sidebar-bottom">
       <button type="button" class="native-settings-btn" data-testid="settings-button" id="nativeSettingsBtn">
@@ -328,9 +370,33 @@
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && backdrop.classList.contains('open')) closeDialog();
       });
+
+      const demoStates = {
+        'preview-task-1': { id: 'preview-task-1', title: 'Task Loading State Preview', state: 'running' },
+        'preview-task-2': { id: 'preview-task-2', title: 'Antigravity 插件本地化修改', state: 'running' },
+        'preview-task-3': { id: 'preview-task-3', title: 'Codex KB 远端定时任务', state: 'waiting' },
+        'preview-task-4': { id: 'preview-task-4', title: 'Organize Resume Files', state: 'idle' },
+      };
+      const taskList = document.getElementById('previewTaskList');
+      if (taskList) {
+        taskList.addEventListener('click', (e) => {
+          const item = e.target && e.target.closest ? e.target.closest('[data-agy-task-id]') : null;
+          if (!item) return;
+          e.preventDefault();
+          const id = item.getAttribute('data-agy-task-id');
+          const cur = demoStates[id];
+          if (!cur) return;
+          cur.state = cur.state === 'running' ? 'waiting' : cur.state === 'waiting' ? 'idle' : 'running';
+          if (window.__AGY_GAUGE_SIDEBAR__ && typeof window.__AGY_GAUGE_SIDEBAR__.setTasks === 'function') {
+            const activeTasks = Object.values(demoStates).filter((t) => t.state === 'running' || t.state === 'waiting');
+            window.__AGY_GAUGE_SIDEBAR__.setTasks(activeTasks, { manual: true });
+          }
+        });
+      }
     })();
   </script>
   <script src="/settings-modal.js"></script>
   <script src="/composer-overlay.js"></script>
+  <script src="/sidebar-loading.js"></script>
 </body>
 </html>

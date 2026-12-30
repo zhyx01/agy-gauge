@@ -17,6 +17,7 @@ const DEFAULT_SETTINGS = {
   showQuotaSegment: true,
   showContextSegment: true,
   showCacheSegment: true,
+  showSidebarLoading: true,
   autoRestartOnSwitch: true,
   autoCheckUpdates: true,
   themeMode: 'system', // 'system' | 'light' | 'dark'

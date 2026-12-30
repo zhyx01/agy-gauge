@@ -1064,6 +1064,13 @@
                 </div>
                 <label class="switch"><input type="checkbox" id="sShowCache" /><span class="slider-knob"></span></label>
               </div>
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-title">左侧栏运行中任务 Loading</span>
+                  <span class="row-desc">在左侧正在执行或等待确认的任务行显示加载指示与高亮条</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="sShowSidebarLoading" /><span class="slider-knob"></span></label>
+              </div>
             </div>
             <div class="card">
               <div class="row">
@@ -1272,6 +1279,8 @@
     $m('sShowQuota').checked = s.showQuotaSegment !== false;
     $m('sShowCtx').checked = s.showContextSegment !== false;
     $m('sShowCache').checked = s.showCacheSegment !== false;
+    const sSidebarLoading = $m('sShowSidebarLoading');
+    if (sSidebarLoading) sSidebarLoading.checked = s.showSidebarLoading !== false;
     $m('sAutoRestart').checked = s.autoRestartOnSwitch !== false;
     const autoCheckEl = $m('sAutoCheckUpdates');
     if (autoCheckEl) autoCheckEl.checked = s.autoCheckUpdates !== false;
@@ -2717,6 +2726,10 @@
   $m('sShowQuota').addEventListener('change', (e) => savePatch({ showQuotaSegment: e.target.checked }));
   $m('sShowCtx').addEventListener('change', (e) => savePatch({ showContextSegment: e.target.checked }));
   $m('sShowCache').addEventListener('change', (e) => savePatch({ showCacheSegment: e.target.checked }));
+  const sShowSidebarLoading = $m('sShowSidebarLoading');
+  if (sShowSidebarLoading) {
+    sShowSidebarLoading.addEventListener('change', (e) => savePatch({ showSidebarLoading: e.target.checked }));
+  }
   $m('sAutoRestart').addEventListener('change', (e) => savePatch({ autoRestartOnSwitch: e.target.checked }));
   const sAutoCheckUpdates = $m('sAutoCheckUpdates');
   if (sAutoCheckUpdates) {

@@ -1,7 +1,7 @@
 {
   "name": "agy-gauge",
   "display_name": "agy-gauge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Lightweight Antigravity Desktop plugin for real-time 5H/7D model quota monitoring, Token usage analytics, context window watermark alerts, Prompt Cache hit rate, and multi-account quick switching.",
   "author": "Custom Local Plugin",
   "min_antigravity_version": "2.30.0"

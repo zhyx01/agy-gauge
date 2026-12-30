@@ -207,18 +207,46 @@ function httpsGetBufferViaProxy(
   });
 }
 
+export function resolveDownloadAcceptHeader(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase();
+    if (host === 'api.github.com') {
+      if (/\/(zipball|tarball)(\/|$)/i.test(u.pathname)) {
+        return 'application/vnd.github+json';
+      }
+      if (/\/releases\/assets\/\d+/i.test(u.pathname)) {
+        return 'application/octet-stream';
+      }
+      return 'application/vnd.github+json';
+    }
+    return '*/*';
+  } catch {
+    return '*/*';
+  }
+}
+
 async function fetchGithubBuffer(urlStr, options = {}, redirectDepth = 0) {
   if (redirectDepth > 5) throw new Error('Too many redirects');
   if (!isAllowedGithubUrl(urlStr)) {
     throw new Error(`Disallowed download URL host: ${urlStr}`);
   }
+  const reqOptions = options.dynamicAccept
+    ? {
+        ...options,
+        headers: {
+          ...(options.headers || {}),
+          Accept: resolveDownloadAcceptHeader(urlStr),
+        },
+      }
+    : options;
   const proxyUrl = resolveEnvProxyUrl();
   let res;
   try {
-    res = await httpsGetBufferDirect(urlStr, options);
+    res = await httpsGetBufferDirect(urlStr, reqOptions);
   } catch (directErr) {
     if (!proxyUrl) throw directErr;
-    res = await httpsGetBufferViaProxy(urlStr, proxyUrl, options);
+    res = await httpsGetBufferViaProxy(urlStr, proxyUrl, reqOptions);
   }
   if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
     const nextUrl = new URL(res.headers.location, urlStr).toString();
@@ -490,7 +518,7 @@ export class UpdateManager {
         await this.downloadZipFn(release.zipUrl, zipPath);
       } else {
         const dl = await fetchGithubBuffer(release.zipUrl, {
-          headers: { Accept: 'application/octet-stream' },
+          dynamicAccept: true,
           timeoutMs: DOWNLOAD_TIMEOUT_MS,
           maxBytes: MAX_DOWNLOAD_BYTES,
         });

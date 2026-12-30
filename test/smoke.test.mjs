@@ -36,6 +36,7 @@ import {
   compareSemver,
   normalizeGithubRelease,
   parseSemver,
+  resolveDownloadAcceptHeader,
   UpdateManager,
 } from '../sidecars/monitor/lib/update-manager.mjs';
 import {
@@ -2521,4 +2522,27 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
   assert.equal(mockWin.__AGY_GAUGE_SIDEBAR__, null);
   assert.equal(mockDoc.getElementById('agy-gauge-sidebar-loading-style'), null);
   assert.equal(row1.getAttribute('data-agy-gauge-task-state'), null);
+});
+
+test('resolveDownloadAcceptHeader avoids HTTP 415 on GitHub API zipball_url while supporting release assets', () => {
+  assert.equal(
+    resolveDownloadAcceptHeader('https://api.github.com/repos/zhyx01/agy-gauge/zipball/v0.5.1'),
+    'application/vnd.github+json',
+  );
+  assert.equal(
+    resolveDownloadAcceptHeader('https://codeload.github.com/zhyx01/agy-gauge/legacy.zip/refs/tags/v0.5.1'),
+    '*/*',
+  );
+  assert.equal(
+    resolveDownloadAcceptHeader('https://github.com/zhyx01/agy-gauge/releases/download/v0.5.1/agy-gauge-0.5.1.zip'),
+    '*/*',
+  );
+  assert.equal(
+    resolveDownloadAcceptHeader('https://release-assets.githubusercontent.com/github-production-release-asset/123'),
+    '*/*',
+  );
+  assert.equal(
+    resolveDownloadAcceptHeader('https://api.github.com/repos/zhyx01/agy-gauge/releases/assets/12345'),
+    'application/octet-stream',
+  );
 });

@@ -2266,13 +2266,17 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
     'utf8',
   );
 
+  // MockNode also tracks paddingLeft for left-bar clearance assertions
+  const sidebarSrcCheck = sidebarSrc.includes('savedPaddingLeft');
+  assert.ok(sidebarSrcCheck);
+
   // Minimal DOM mock supporting sidebar-loading.js selectors, attributes, and child manipulation
   class MockNode {
     constructor(tagName = 'DIV', attrs = {}) {
       this.nodeType = 1;
       this.tagName = tagName.toUpperCase();
       this.attrs = new Map();
-      this.style = { position: '', paddingRight: '' };
+      this.style = { position: '', paddingLeft: '', paddingRight: '' };
       this.children = [];
       this.parentElement = null;
       this.isConnected = true;
@@ -2408,12 +2412,15 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
   sidebarList._rect = { left: 0, top: 40, width: 230, height: 420 };
   const row1 = new MockNode('A', { href: '/c/id-run-1' });
   row1.textContent = 'Implement Sidebar Loading';
+  const row2Wrap = new MockNode('DIV');
+  row2Wrap._rect = { left: 8, top: 44, width: 220, height: 34 };
   const row2 = new MockNode('BUTTON');
   row2.textContent = 'Review Release Notes';
+  row2Wrap.appendChild(row2);
   const row3 = new MockNode('A', { href: '/c/id-idle-3' });
   row3.textContent = 'Old Idle Task';
   sidebarList.appendChild(row1);
-  sidebarList.appendChild(row2);
+  sidebarList.appendChild(row2Wrap);
   sidebarList.appendChild(row3);
   body.appendChild(sidebarList);
 
@@ -2431,8 +2438,9 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
       if (list) listeners.set(ev, list.filter((f) => f !== fn));
     },
     getComputedStyle: (el) => ({
-      display: el === row1 ? 'flex' : 'block',
+      display: el === row1 || el === row2Wrap ? 'flex' : 'block',
       position: el.style.position || 'static',
+      paddingLeft: el.style.paddingLeft || (el === row2Wrap ? '12px' : '0px'),
       paddingRight: el.style.paddingRight || '10px',
       backgroundColor: 'rgb(255, 255, 255)',
     }),
@@ -2485,8 +2493,9 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
   vm.runInNewContext(sidebarSrc, ctx);
   await new Promise((r) => setImmediate(r));
 
-  // Verify row1 matched by href ID (running, flex inline) & row2 matched by title fallback (waiting, block overlay)
+  // Verify row1 matched by href ID (running, flex inline) & gets safe paddingLeft clearance (>= 10px)
   assert.equal(row1.getAttribute('data-agy-gauge-task-state'), 'running');
+  assert.equal(row1.style.paddingLeft, '10px');
   assert.ok(row1.querySelector(':scope > .agy-sl-bar[data-agy-gauge-owned="1"]'));
   const ind1 = row1.querySelector(':scope > .agy-sl-indicator[data-agy-gauge-owned="1"]');
   assert.ok(ind1);
@@ -2494,13 +2503,15 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
   assert.equal(ind1.getAttribute('data-agy-gauge-sl-pos'), 'inline');
   assert.ok(ind1.innerHTML.includes('agy-sl-spinner'));
 
-  assert.equal(row2.getAttribute('data-agy-gauge-task-state'), 'waiting');
-  const ind2 = row2.querySelector(':scope > .agy-sl-indicator[data-agy-gauge-owned="1"]');
+  // Verify row2 (0px inner button) promotes decoration to padded outer single-task row wrapper (row2Wrap, paddingLeft 12px)
+  assert.equal(row2.getAttribute('data-agy-gauge-task-state'), null);
+  assert.equal(row2Wrap.getAttribute('data-agy-gauge-task-state'), 'waiting');
+  assert.equal(row2Wrap.style.paddingLeft, '');
+  const ind2 = row2Wrap.querySelector(':scope > .agy-sl-indicator[data-agy-gauge-owned="1"]');
   assert.ok(ind2);
   assert.equal(ind2.getAttribute('data-state'), 'waiting');
-  assert.equal(ind2.getAttribute('data-agy-gauge-sl-pos'), 'overlay');
+  assert.equal(ind2.getAttribute('data-agy-gauge-sl-pos'), 'inline');
   assert.ok(ind2.innerHTML.includes('agy-sl-wait-dot'));
-  assert.equal(row2.style.paddingRight, '28px');
 
   assert.equal(row3.getAttribute('data-agy-gauge-task-state'), null);
 
@@ -2509,8 +2520,8 @@ test('sidebar-loading.js matches rows by ID and title, renders Scheme B bar + sp
     fn({ detail: { showSidebarLoading: false } });
   }
   assert.equal(row1.getAttribute('data-agy-gauge-task-state'), null);
-  assert.equal(row2.getAttribute('data-agy-gauge-task-state'), null);
-  assert.equal(row2.style.paddingRight, '');
+  assert.equal(row1.style.paddingLeft, '');
+  assert.equal(row2Wrap.getAttribute('data-agy-gauge-task-state'), null);
   assert.equal(mockWin.__AGY_GAUGE_SIDEBAR__.getState().decoratedCount, 0);
 
   // Re-enabling restores decorations, and destroy removes style + state

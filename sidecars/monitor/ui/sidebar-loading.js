@@ -138,7 +138,7 @@
       }
       .agy-sl-bar {
         position: absolute;
-        left: 0;
+        left: 1px;
         top: 5px;
         bottom: 5px;
         width: 2.5px;
@@ -513,10 +513,48 @@
       if (meta.hadPosition) {
         row.style.position = meta.savedPosition;
       }
+      if (meta.hadPaddingLeft) {
+        row.style.paddingLeft = meta.savedPaddingLeft;
+      }
       if (meta.hadPaddingRight) {
         row.style.paddingRight = meta.savedPaddingRight;
       }
     }
+  }
+
+  function resolveVisualRowTarget(matchedEl, containers) {
+    if (!matchedEl || !matchedEl.parentElement) return matchedEl;
+    const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(matchedEl) : null;
+    const pl = cs ? parseFloat(cs.paddingLeft) : 0;
+    if (Number.isFinite(pl) && pl >= 8) return matchedEl;
+
+    const baseText = stripTrailingMeta(extractRowText(matchedEl));
+    if (!baseText) return matchedEl;
+    const baseRect =
+      typeof matchedEl.getBoundingClientRect === 'function' ? matchedEl.getBoundingClientRect() : null;
+
+    let best = matchedEl;
+    let cur = matchedEl.parentElement;
+    for (let depth = 0; depth < 2 && cur && cur !== document.body; depth += 1) {
+      if (containers.includes(cur)) break;
+      if (cur.getAttribute && cur.getAttribute(OWNED_ATTR) === '1') break;
+      if (typeof cur.getBoundingClientRect === 'function') {
+        const pr = cur.getBoundingClientRect();
+        if (pr.height <= 0 || pr.height > 72) break;
+        if (baseRect && pr.width < baseRect.width) break;
+      }
+      const parentText = stripTrailingMeta(extractRowText(cur));
+      if (!parentText || parentText !== baseText) break;
+
+      const pcs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(cur) : null;
+      const parentPl = pcs ? parseFloat(pcs.paddingLeft) : 0;
+      if (Number.isFinite(parentPl) && parentPl > (Number.isFinite(pl) ? pl : 0)) {
+        best = cur;
+        if (parentPl >= 8) break;
+      }
+      cur = cur.parentElement;
+    }
+    return best;
   }
 
   function decorateRow(row, task, theme) {
@@ -529,13 +567,22 @@
     if (!meta) {
       meta = {
         savedPosition: row.style ? row.style.position || '' : '',
+        savedPaddingLeft: row.style ? row.style.paddingLeft || '' : '',
         savedPaddingRight: row.style ? row.style.paddingRight || '' : '',
         hadPosition: false,
+        hadPaddingLeft: false,
         hadPaddingRight: false,
       };
       if (row.style && (!cs || cs.position === 'static' || !cs.position)) {
         row.style.position = 'relative';
         meta.hadPosition = true;
+      }
+      if (row.style) {
+        const pl = cs ? parseFloat(cs.paddingLeft) : 0;
+        if (!Number.isFinite(pl) || pl < 10) {
+          row.style.paddingLeft = '10px';
+          meta.hadPaddingLeft = true;
+        }
       }
       if (!isFlex && row.style) {
         const pr = cs ? parseFloat(cs.paddingRight) : 0;
@@ -610,7 +657,14 @@
     }
 
     const candidates = collectTaskRowCandidates(containers);
-    const matched = matchTasksToRows(state.tasks, candidates);
+    const rawMatched = matchTasksToRows(state.tasks, candidates);
+    const matched = new Map();
+    for (const [el, task] of rawMatched.entries()) {
+      const target = resolveVisualRowTarget(el, containers);
+      if (!matched.has(target)) {
+        matched.set(target, task);
+      }
+    }
 
     // Clean up rows that are no longer running or disconnected
     for (const row of Array.from(state.decoratedRows.keys())) {
